@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+"""
+FullAgent workflow orchestrator.
+
+User input -> task.md -> git worktree -> planner -> implementer -> tests
+-> fixer loop -> diff -> reviewer -> report -> optional commit/PR.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_CONFIG = {
+    "worktree_dir": "../FullAgent-worktrees",
+    "max_fix_attempts": 3,
+    "max_review_attempts": 2,
+    "max_question_rounds": 2,
+    "default_timeout_seconds": 1800,
+    "stage_timeouts": {},
+    "approval_pattern": "(?i)\\b(APPROVED|승인)\\b",
+    "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
+    "commands": {
+        "skill_detector": "",
+        "brainstormer": "",
+        "planner": "",
+        "test_writer": "",
+        "implementer": "",
+        "answerer": "",
+        "tester": "",
+        "fixer": "",
+        "reviewer": "",
+        "review_fixer": "",
+        "commit": "git add -A && git commit -m {quoted_title}",
+        "pr": "",
+    },
+    "roles": {
+        "skill_detector": "FullAgent Skill Detector",
+        "brainstormer": "Claude Brainstormer",
+        "planner": "Claude Planner",
+        "test_writer": "Codex Test Writer",
+        "implementer": "Codex Implementer",
+        "answerer": "Claude Answerer",
+        "tester": "Test Runner",
+        "fixer": "Codex Fixer",
+        "reviewer": "Claude Reviewer",
+        "review_fixer": "Codex Review Fixer",
+        "commit": "Git Committer",
+        "pr": "GitHub Publisher",
+    },
+}
+
+
+@dataclass(frozen=True)
+class RunContext:
+    repo: Path
+    run_id: str
+    run_dir: Path
+    worktree: Path
+    task_file: Path
+    brainstorm_file: Path
+    plan_file: Path
+    test_plan_file: Path
+    diff_file: Path
+    review_file: Path
+    report_file: Path
+    state_file: Path
+    dashboard_file: Path
+    messages_dir: Path
+    snapshots_dir: Path
+    title: str
+    branch: str
+
+
+def main() -> int:
+    args = parse_args()
+    repo = Path.cwd().resolve()
+
+    if args.init:
+        return init_project(repo, force=args.force)
+    if args.list_runs:
+        return list_runs(repo)
+
+    config = load_config(repo / "fullagent.json")
+
+    if args.doctor:
+        return doctor(repo, config)
+
+    ensure_git_repo(repo)
+    ensure_head_exists(repo)
+    validate_config(config, args)
+
+    task = compose_task(args)
+    title = args.title or summarize_title(task)
+    run_id = make_run_id(title)
+    run_dir = repo / "runs" / run_id
+    worktree_root = (repo / config["worktree_dir"]).resolve()
+    worktree = worktree_root / run_id
+    branch = f"codex/{run_id}"
+    ctx = RunContext(
+        repo=repo,
+        run_id=run_id,
+        run_dir=run_dir,
+        worktree=worktree,
+        task_file=run_dir / "task.md",
+        brainstorm_file=run_dir / "brainstorm.md",
+        plan_file=run_dir / "plan.md",
+        test_plan_file=run_dir / "test-plan.md",
+        diff_file=run_dir / "diff.patch",
+        review_file=run_dir / "review.md",
+        report_file=run_dir / "report.md",
+        state_file=run_dir / "state.json",
+        dashboard_file=run_dir / "index.html",
+        messages_dir=run_dir / "messages",
+        snapshots_dir=run_dir / "snapshots",
+        title=title,
+        branch=branch,
+    )
+
+    ctx.run_dir.mkdir(parents=True, exist_ok=False)
+    ctx.messages_dir.mkdir(parents=True, exist_ok=True)
+    ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    update_state(ctx, "created", "task")
+    write_task(ctx, task)
+    add_message(ctx, "user", "User", "Hackathon Brief", task)
+
+    update_state(ctx, "running", "skill_detector")
+    run_stage("skill_detector", ctx, config, required=False)
+    auto_detect_skills(ctx, task)
+
+    update_state(ctx, "running", "worktree")
+    create_worktree(ctx)
+
+    status = "failed"
+    try:
+        if args.dry_run:
+            status = "dry_run_ready"
+            return finish(ctx, status, config, args)
+
+        update_state(ctx, "running", "brainstormer")
+        run_stage("brainstormer", ctx, config, required=False)
+        capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
+
+        update_state(ctx, "running", "planner")
+        run_stage("planner", ctx, config, required=True)
+        capture_artifact_message(ctx, "planner", config, ctx.plan_file)
+        snapshot_worktree(ctx, "03-plan")
+
+        update_state(ctx, "running", "test_writer")
+        run_stage_with_answers("test_writer", ctx, config, required=False)
+        capture_artifact_message(ctx, "test_writer", config, ctx.test_plan_file)
+        snapshot_worktree(ctx, "05-tests")
+
+        update_state(ctx, "running", "implementer")
+        run_stage_with_answers("implementer", ctx, config, required=True)
+        snapshot_worktree(ctx, "04-implement")
+
+        tests_ok = run_tests_with_fixes(ctx, config)
+        if not tests_ok:
+            status = "tests_failed"
+            return finish(ctx, status, config, args)
+        snapshot_worktree(ctx, "05-green")
+
+        approved = run_review_loop(ctx, config)
+        if not approved:
+            status = "review_rejected"
+            return finish(ctx, status, config, args)
+
+        if args.commit:
+            update_state(ctx, "running", "commit")
+            run_stage("commit", ctx, config, required=True)
+            snapshot_worktree(ctx, "07-commit")
+        if args.pr:
+            update_state(ctx, "running", "pr")
+            run_stage("pr", ctx, config, required=True)
+
+        status = "approved"
+        return finish(ctx, status, config, args)
+    except KeyboardInterrupt:
+        status = "interrupted"
+        add_message(ctx, "orchestrator", "FullAgent", "Interrupted", "Run interrupted by user.")
+        return finish(ctx, status, config, args)
+    except Exception as exc:
+        status = "failed"
+        add_message(
+            ctx,
+            "orchestrator",
+            "FullAgent",
+            "Run Failed",
+            f"{type(exc).__name__}: {exc}",
+        )
+        return finish(ctx, status, config, args)
+    finally:
+        if args.cleanup_worktree:
+            subprocess.run(
+                ["git", "worktree", "remove", str(ctx.worktree)],
+                cwd=ctx.repo,
+                check=False,
+            )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run the FullAgent workflow.")
+    parser.add_argument("task", nargs="?", help="User request to save into runs/<id>/task.md.")
+    parser.add_argument("--init", action="store_true", help="Create fullagent.json from the example config.")
+    parser.add_argument("--force", action="store_true", help="Overwrite files created by --init.")
+    parser.add_argument("--doctor", action="store_true", help="Validate git, config, prompts, and local CLIs.")
+    parser.add_argument("--list-runs", action="store_true", help="List recent FullAgent runs.")
+    parser.add_argument("--dry-run", action="store_true", help="Create run artifacts and worktree, then stop before agents run.")
+    parser.add_argument("--brief", help="Path to a hackathon brief or PRD Markdown file.")
+    parser.add_argument("--design", help="Path to a design notes file.")
+    parser.add_argument("--title", help="Short title used for run and branch names.")
+    parser.add_argument(
+        "--overnight",
+        action="store_true",
+        help="Mark this run as unattended hackathon mode in task and report artifacts.",
+    )
+    parser.add_argument("--commit", action="store_true", help="Commit approved changes.")
+    parser.add_argument("--pr", action="store_true", help="Create a PR after commit.")
+    parser.add_argument(
+        "--cleanup-worktree",
+        action="store_true",
+        help="Remove the worktree after the run finishes.",
+    )
+    args = parser.parse_args()
+    if not (args.init or args.doctor or args.list_runs) and not args.task:
+        parser.error("task is required unless --init, --doctor, or --list-runs is used")
+    return args
+
+
+def compose_task(args: argparse.Namespace) -> str:
+    parts = ["# User Request", "", args.task.strip()]
+    if args.overnight:
+        parts.extend(
+            [
+                "",
+                "# Overnight Mode",
+                "",
+                "Run autonomously. Prefer explicit assumptions, tests, fixer loops, review feedback handling, and a clear morning report over stopping for clarification.",
+            ]
+        )
+    for label, path_value in [("Hackathon Brief", args.brief), ("Design Notes", args.design)]:
+        if not path_value:
+            continue
+        path = Path(path_value).expanduser().resolve()
+        parts.extend(["", f"# {label}: {path}", "", path.read_text(encoding="utf-8")])
+    return "\n".join(parts).strip()
+
+
+def init_project(repo: Path, *, force: bool) -> int:
+    source = repo / "fullagent.example.json"
+    target = repo / "fullagent.json"
+    if not source.exists():
+        print("Missing fullagent.example.json", file=sys.stderr)
+        return 1
+    if target.exists() and not force:
+        print("fullagent.json already exists. Use --force to overwrite.")
+        return 0
+    target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"Created {target}")
+    return 0
+
+
+def doctor(repo: Path, config: dict[str, Any]) -> int:
+    checks: list[tuple[str, bool, str]] = []
+
+    git_ok = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    head_ok = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    checks.append(("git repository", git_ok, "run inside a git repository"))
+    checks.append(("git HEAD", head_ok, "create an initial commit"))
+    checks.append(("fullagent.json", (repo / "fullagent.json").exists(), "run python3 fullagent.py --init"))
+    checks.append((".claude/settings.json", (repo / ".claude" / "settings.json").exists(), "Claude team settings missing"))
+
+    for prompt in [
+        "skill-detector.md",
+        "claude-brainstormer.md",
+        "claude-planner.md",
+        "codex-test-writer.md",
+        "codex-implementer.md",
+        "claude-answerer.md",
+        "codex-fixer.md",
+        "codex-review-fixer.md",
+        "claude-reviewer.md",
+    ]:
+        path = repo / "prompts" / prompt
+        checks.append((f"prompt {prompt}", path.exists(), f"missing {path}"))
+
+    commands = config.get("commands", {})
+    for stage in required_stages(argparse.Namespace(commit=False, pr=False)):
+        command = commands.get(stage, "")
+        checks.append((f"command {stage}", bool(command), f"set commands.{stage} in fullagent.json"))
+
+    for binary in configured_binaries(commands):
+        checks.append((f"binary {binary}", shutil.which(binary) is not None, f"{binary} not found in PATH"))
+
+    width = max(len(name) for name, _, _ in checks)
+    failed = False
+    for name, ok, hint in checks:
+        marker = "ok" if ok else "FAIL"
+        print(f"{marker:4} {name:<{width}}  {'' if ok else hint}")
+        failed = failed or not ok
+    return 1 if failed else 0
+
+
+def list_runs(repo: Path) -> int:
+    runs_dir = repo / "runs"
+    if not runs_dir.exists():
+        print("No runs yet.")
+        return 0
+    rows = []
+    for state_file in sorted(runs_dir.glob("*/state.json"), reverse=True):
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        rows.append(
+            (
+                state.get("updated_at", ""),
+                state.get("status", ""),
+                state.get("current_stage", ""),
+                state.get("title", state_file.parent.name),
+                str(state_file.parent / "index.html"),
+            )
+        )
+    if not rows:
+        print("No runs yet.")
+        return 0
+    for updated, status, stage, title, dashboard in rows[:20]:
+        print(f"{updated}  {status:16}  {stage:14}  {title}  {dashboard}")
+    return 0
+
+
+def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
+    if getattr(args, "dry_run", False):
+        return
+    missing = [
+        stage
+        for stage in required_stages(args)
+        if not config.get("commands", {}).get(stage)
+    ]
+    if missing:
+        raise SystemExit(
+            "Missing required commands in fullagent.json: " + ", ".join(missing)
+        )
+    re.compile(config["approval_pattern"])
+    re.compile(config["question_pattern"])
+
+
+def required_stages(args: argparse.Namespace) -> list[str]:
+    stages = ["planner", "implementer", "tester", "fixer", "reviewer", "review_fixer"]
+    if getattr(args, "commit", False):
+        stages.append("commit")
+    if getattr(args, "pr", False):
+        stages.append("pr")
+    return stages
+
+
+def configured_binaries(commands: dict[str, str]) -> list[str]:
+    binaries = set()
+    for command in commands.values():
+        if not command:
+            continue
+        try:
+            first = shlex.split(command)[0]
+        except ValueError:
+            continue
+        if first and "/" not in first and first not in {"if", "test", "printf", "cat", "touch"}:
+            binaries.add(first)
+    return sorted(binaries)
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    if path.exists():
+        user_config = json.loads(path.read_text(encoding="utf-8"))
+        deep_merge(config, user_config)
+    return config
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            deep_merge(base[key], value)
+        else:
+            base[key] = value
+
+
+def ensure_git_repo(repo: Path) -> None:
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=repo,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise SystemExit("This command must be run inside a git repository.")
+
+
+def ensure_head_exists(repo: Path) -> None:
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise SystemExit(
+            "Git worktrees need an existing HEAD. Create an initial commit first."
+        )
+
+
+def summarize_title(task: str) -> str:
+    words = re.findall(r"[A-Za-z0-9가-힣]+", task)
+    return "-".join(words[:8]) or "task"
+
+
+def make_run_id(title: str) -> str:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^A-Za-z0-9가-힣-]+", "-", title).strip("-").lower()
+    return f"{stamp}-{slug[:48] or 'task'}"
+
+
+def write_task(ctx: RunContext, task: str) -> None:
+    ctx.task_file.write_text(
+        f"# Task\n\n{task.strip()}\n\n"
+        f"Run ID: `{ctx.run_id}`\n"
+        f"Created: `{dt.datetime.now().isoformat(timespec='seconds')}`\n",
+        encoding="utf-8",
+    )
+
+
+def create_worktree(ctx: RunContext) -> None:
+    ctx.worktree.parent.mkdir(parents=True, exist_ok=True)
+    run(["git", "worktree", "add", "-b", ctx.branch, str(ctx.worktree), "HEAD"], ctx.repo)
+    snapshot_worktree(ctx, "02-worktree")
+    add_message(
+        ctx,
+        "orchestrator",
+        "FullAgent",
+        "Worktree Created",
+        f"Branch: `{ctx.branch}`\n\nWorktree: `{ctx.worktree}`",
+    )
+
+
+def extract_questions(text: str, config: dict[str, Any]) -> list[str]:
+    pattern = config.get("question_pattern", DEFAULT_CONFIG["question_pattern"])
+    return [question.strip() for question in re.findall(pattern, text)]
+
+
+def run_stage_with_answers(
+    name: str,
+    ctx: RunContext,
+    config: dict[str, Any],
+    *,
+    required: bool,
+) -> subprocess.CompletedProcess[str]:
+    """Run a stage; if it raises QUESTION: lines, route them to the answerer and retry."""
+    max_rounds = int(config.get("max_question_rounds", 2))
+    result = run_stage(name, ctx, config, required=required)
+    if not config["commands"].get("answerer"):
+        return result
+    questions_file = ctx.run_dir / "questions.md"
+    answers_file = ctx.run_dir / "answers.md"
+    for round_number in range(1, max_rounds + 1):
+        questions = extract_questions(result.stdout + "\n" + result.stderr, config)
+        if not questions:
+            return result
+        questions_file.write_text(
+            "\n".join(
+                [f"# Questions from {role_name(config, name)} (round {round_number})", ""]
+                + [f"- {question}" for question in questions]
+                + [""]
+            ),
+            encoding="utf-8",
+        )
+        add_message(
+            ctx,
+            name,
+            role_name(config, name),
+            f"Questions Raised: Round {round_number}",
+            "\n".join(f"- {question}" for question in questions),
+        )
+        update_state(
+            ctx,
+            "running",
+            "answerer",
+            {"question_round": round_number, "questioner": name},
+        )
+        run_stage("answerer", ctx, config, required=True)
+        capture_artifact_message(ctx, "answerer", config, answers_file)
+        update_state(ctx, "running", name, {"question_round": round_number})
+        result = run_stage(name, ctx, config, required=required)
+    return result
+
+
+def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
+    max_attempts = int(config.get("max_fix_attempts", 3))
+    for attempt in range(max_attempts + 1):
+        update_state(ctx, "running", "tester", {"test_attempt": attempt + 1})
+        tester = run_stage("tester", ctx, config, required=True, check=False)
+        if tester.returncode == 0:
+            add_message(
+                ctx,
+                "tester",
+                role_name(config, "tester"),
+                "Tests Passed",
+                tester.stdout or "Test command completed successfully.",
+            )
+            return True
+        if attempt == max_attempts:
+            add_message(
+                ctx,
+                "tester",
+                role_name(config, "tester"),
+                "Tests Failed",
+                tester.stderr or tester.stdout or "Test command failed.",
+            )
+            return False
+        add_message(
+            ctx,
+            "tester",
+            role_name(config, "tester"),
+            f"Tests Failed: Attempt {attempt + 1}",
+            tester.stderr or tester.stdout or "Test command failed.",
+        )
+        update_state(ctx, "running", "fixer", {"fix_attempt": attempt + 1})
+        run_stage("fixer", ctx, config, required=True, extra={"attempt": str(attempt + 1)})
+        snapshot_worktree(ctx, f"05-fix-{attempt + 1}")
+    return False
+
+
+def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
+    result = run_stage("reviewer", ctx, config, required=True, check=False)
+    text = ""
+    if ctx.review_file.exists():
+        text += ctx.review_file.read_text(encoding="utf-8", errors="replace")
+    text += "\n" + result.stdout + "\n" + result.stderr
+    approved = result.returncode == 0 and re.search(config["approval_pattern"], text) is not None
+    add_message(
+        ctx,
+        "reviewer",
+        role_name(config, "reviewer"),
+        "Review Approved" if approved else "Review Needs Work",
+        text.strip() or "Reviewer produced no output.",
+    )
+    return approved
+
+
+def run_review_loop(ctx: RunContext, config: dict[str, Any]) -> bool:
+    max_attempts = int(config.get("max_review_attempts", 2))
+    for attempt in range(max_attempts + 1):
+        update_state(ctx, "running", "diff", {"review_attempt": attempt + 1})
+        write_diff(ctx)
+
+        update_state(ctx, "running", "reviewer", {"review_attempt": attempt + 1})
+        approved = run_reviewer(ctx, config)
+        if approved:
+            snapshot_worktree(ctx, "06-review-approved")
+            return True
+
+        if attempt == max_attempts:
+            snapshot_worktree(ctx, "06-review-rejected")
+            return False
+
+        update_state(ctx, "running", "review_fixer", {"review_fix_attempt": attempt + 1})
+        run_stage(
+            "review_fixer",
+            ctx,
+            config,
+            required=True,
+            extra={"attempt": str(attempt + 1)},
+        )
+        snapshot_worktree(ctx, f"06-review-fix-{attempt + 1}")
+
+        tests_ok = run_tests_with_fixes(ctx, config)
+        if not tests_ok:
+            add_message(
+                ctx,
+                "review_fixer",
+                role_name(config, "review_fixer"),
+                "Review Fix Failed Tests",
+                "Review feedback was applied, but the test/fixer loop could not reach green.",
+            )
+            return False
+    return False
+
+
+def write_diff(ctx: RunContext) -> None:
+    result = run(["git", "diff", "--binary"], ctx.worktree, capture=True)
+    ctx.diff_file.write_text(result.stdout, encoding="utf-8")
+    add_message(
+        ctx,
+        "orchestrator",
+        "FullAgent",
+        "Diff Generated",
+        f"Diff bytes: `{len(result.stdout.encode('utf-8'))}`\n\n`{ctx.diff_file}`",
+    )
+
+
+def finish(
+    ctx: RunContext,
+    status: str,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+) -> int:
+    report = [
+        f"# FullAgent Report: {ctx.title}",
+        "",
+        f"- Status: `{status}`",
+        f"- Run ID: `{ctx.run_id}`",
+        f"- Branch: `{ctx.branch}`",
+        f"- Worktree: `{ctx.worktree}`",
+        f"- Task: `{ctx.task_file}`",
+        f"- Brainstorm: `{ctx.brainstorm_file}`",
+        f"- Plan: `{ctx.plan_file}`",
+        f"- Test plan: `{ctx.test_plan_file}`",
+        f"- Diff: `{ctx.diff_file}`",
+        f"- Review: `{ctx.review_file}`",
+        f"- Snapshots: `{ctx.snapshots_dir}`",
+        f"- Dashboard: `{ctx.dashboard_file}`",
+        f"- Review attempts: `{read_state_value(ctx, 'review_attempt', 0)}`",
+        f"- Test fix attempts: `{read_state_value(ctx, 'fix_attempt', 0)}`",
+        f"- Review fix attempts: `{read_state_value(ctx, 'review_fix_attempt', 0)}`",
+        f"- Commit requested: `{args.commit}`",
+        f"- PR requested: `{args.pr}`",
+        "",
+        "## Morning Checklist",
+        "",
+        "- Open the dashboard and read the final review.",
+        "- Inspect `diff.patch` for product fit and scope creep.",
+        "- Run the main demo path manually.",
+        "- Commit or open a PR if the run was not launched with those options.",
+        "",
+    ]
+    ctx.report_file.write_text("\n".join(report), encoding="utf-8")
+    update_state(ctx, status, "done")
+    write_dashboard(ctx)
+    write_runs_index(ctx.repo)
+    print(ctx.report_file)
+    return 0 if status == "approved" else 1
+
+
+def run_stage(
+    name: str,
+    ctx: RunContext,
+    config: dict[str, Any],
+    *,
+    required: bool,
+    check: bool = True,
+    extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = config["commands"].get(name, "")
+    if not command:
+        if required:
+            raise SystemExit(f"Missing command: commands.{name} in fullagent.json")
+        return subprocess.CompletedProcess(args=name, returncode=0, stdout="", stderr="")
+
+    values = template_values(ctx)
+    if extra:
+        values.update(extra)
+    rendered = command.format(**values)
+    log_file = ctx.run_dir / f"{name}.log"
+    add_message(
+        ctx,
+        name,
+        role_name(config, name),
+        "Stage Started",
+        f"Command:\n\n```bash\n{rendered}\n```",
+    )
+    try:
+        result = subprocess.run(
+            rendered,
+            cwd=stage_cwd(ctx),
+            shell=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=stage_timeout(config, name),
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        result = subprocess.CompletedProcess(
+            args=rendered,
+            returncode=124,
+            stdout=stdout,
+            stderr=f"{stderr}\nStage timed out after {stage_timeout(config, name)} seconds.",
+        )
+    log_file.write_text(
+        f"$ {rendered}\n\n## stdout\n{result.stdout}\n\n## stderr\n{result.stderr}\n",
+        encoding="utf-8",
+    )
+    output = result.stdout.strip() or result.stderr.strip() or "No output."
+    add_message(
+        ctx,
+        name,
+        role_name(config, name),
+        "Stage Finished" if result.returncode == 0 else "Stage Failed",
+        f"Exit code: `{result.returncode}`\n\n{output}",
+    )
+    if check and result.returncode != 0:
+        raise RuntimeError(f"Stage failed: {name}. See {log_file}")
+    return result
+
+
+def stage_timeout(config: dict[str, Any], name: str) -> int:
+    timeouts = config.get("stage_timeouts", {})
+    return int(timeouts.get(name, config.get("default_timeout_seconds", 1800)))
+
+
+def stage_cwd(ctx: RunContext) -> Path:
+    return ctx.worktree if ctx.worktree.exists() else ctx.repo
+
+
+def template_values(ctx: RunContext) -> dict[str, str]:
+    return {
+        "repo": shlex.quote(str(ctx.repo)),
+        "worktree": shlex.quote(str(ctx.worktree)),
+        "run_dir": shlex.quote(str(ctx.run_dir)),
+        "task_file": shlex.quote(str(ctx.task_file)),
+        "brainstorm_file": shlex.quote(str(ctx.brainstorm_file)),
+        "plan_file": shlex.quote(str(ctx.plan_file)),
+        "test_plan_file": shlex.quote(str(ctx.test_plan_file)),
+        "diff_file": shlex.quote(str(ctx.diff_file)),
+        "review_file": shlex.quote(str(ctx.review_file)),
+        "report_file": shlex.quote(str(ctx.report_file)),
+        "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
+        "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
+        "skill_detector_prompt": shlex.quote(str(ctx.repo / "prompts" / "skill-detector.md")),
+        "brainstormer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-brainstormer.md")),
+        "planner_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-planner.md")),
+        "test_writer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-test-writer.md")),
+        "implementer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-implementer.md")),
+        "answerer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-answerer.md")),
+        "fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-fixer.md")),
+        "reviewer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-reviewer.md")),
+        "review_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-review-fixer.md")),
+        "title": ctx.title,
+        "quoted_title": shlex.quote(ctx.title),
+        "run_id": ctx.run_id,
+        "branch": shlex.quote(ctx.branch),
+    }
+
+
+def role_name(config: dict[str, Any], stage: str) -> str:
+    return config.get("roles", {}).get(stage, stage.replace("_", " ").title())
+
+
+def read_state_value(ctx: RunContext, key: str, default: Any) -> Any:
+    if not ctx.state_file.exists():
+        return default
+    state = json.loads(ctx.state_file.read_text(encoding="utf-8"))
+    return state.get(key, default)
+
+
+def auto_detect_skills(ctx: RunContext, task: str) -> None:
+    hints = {
+        "frontend": ["ui", "css", "react", "vue", "화면", "프론트", "디자인"],
+        "backend": ["api", "server", "database", "db", "서버", "백엔드"],
+        "testing": ["test", "tdd", "테스트", "검증"],
+        "docs": ["readme", "문서", "docs", "documentation"],
+        "git": ["branch", "commit", "pr", "worktree", "브랜치", "커밋"],
+    }
+    lowered = task.lower()
+    detected = [
+        name
+        for name, keywords in hints.items()
+        if any(keyword in lowered for keyword in keywords)
+    ]
+    if not detected:
+        detected = ["general"]
+    update_state(ctx, "running", "skill_detector", {"detected_skills": detected})
+    add_message(
+        ctx,
+        "skill_detector",
+        "FullAgent Skill Detector",
+        "Skills Detected",
+        "\n".join(f"- {skill}" for skill in detected),
+    )
+
+
+def snapshot_worktree(ctx: RunContext, label: str) -> None:
+    if not ctx.worktree.exists():
+        return
+    diff = subprocess.run(
+        ["git", "diff", "--binary"],
+        cwd=ctx.worktree,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    status = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=ctx.worktree,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stamp = dt.datetime.now().strftime("%H%M%S")
+    safe_label = re.sub(r"[^A-Za-z0-9가-힣-]+", "-", label).strip("-") or "snapshot"
+    patch_file = ctx.snapshots_dir / f"{stamp}-{safe_label}.patch"
+    status_file = ctx.snapshots_dir / f"{stamp}-{safe_label}.status"
+    patch_file.write_text(diff.stdout, encoding="utf-8")
+    status_file.write_text(status.stdout, encoding="utf-8")
+    add_message(
+        ctx,
+        "snapshot",
+        "FullAgent Autosave",
+        f"Snapshot: {label}",
+        f"Patch: `{patch_file}`\n\nStatus:\n\n```text\n{status.stdout or 'clean'}\n```",
+    )
+
+
+def update_state(
+    ctx: RunContext,
+    status: str,
+    stage: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    state = {
+        "run_id": ctx.run_id,
+        "title": ctx.title,
+        "status": status,
+        "current_stage": stage,
+        "branch": ctx.branch,
+        "repo": str(ctx.repo),
+        "worktree": str(ctx.worktree),
+        "task_file": str(ctx.task_file),
+        "brainstorm_file": str(ctx.brainstorm_file),
+        "plan_file": str(ctx.plan_file),
+        "test_plan_file": str(ctx.test_plan_file),
+        "diff_file": str(ctx.diff_file),
+        "review_file": str(ctx.review_file),
+        "report_file": str(ctx.report_file),
+        "dashboard_file": str(ctx.dashboard_file),
+        "snapshots_dir": str(ctx.snapshots_dir),
+        "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    if ctx.state_file.exists():
+        previous = json.loads(ctx.state_file.read_text(encoding="utf-8"))
+        state = {**previous, **state}
+    if extra:
+        state.update(extra)
+    ctx.state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def add_message(ctx: RunContext, stage: str, role: str, title: str, body: str) -> Path:
+    existing = sorted(ctx.messages_dir.glob("*.md"))
+    index = len(existing) + 1
+    path = ctx.messages_dir / f"{index:03d}-{stage}.md"
+    path.write_text(
+        "\n".join(
+            [
+                "---",
+                f"stage: {stage}",
+                f"role: {role}",
+                f"title: {title}",
+                f"created_at: {dt.datetime.now().isoformat(timespec='seconds')}",
+                "---",
+                "",
+                f"# {title}",
+                "",
+                body.strip(),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def capture_artifact_message(
+    ctx: RunContext,
+    stage: str,
+    config: dict[str, Any],
+    artifact: Path,
+) -> None:
+    if not artifact.exists():
+        return
+    content = artifact.read_text(encoding="utf-8", errors="replace").strip()
+    if content:
+        add_message(ctx, stage, role_name(config, stage), f"{stage.title()} Artifact", content)
+
+
+def write_dashboard(ctx: RunContext) -> None:
+    state = {}
+    if ctx.state_file.exists():
+        state = json.loads(ctx.state_file.read_text(encoding="utf-8"))
+    messages = [parse_message(path) for path in sorted(ctx.messages_dir.glob("*.md"))]
+    diff_preview = read_preview(ctx.diff_file, 8000)
+    review_preview = read_preview(ctx.review_file, 4000)
+    html_text = render_dashboard(ctx, state, messages, diff_preview, review_preview)
+    ctx.dashboard_file.write_text(html_text, encoding="utf-8")
+
+
+def write_runs_index(repo: Path) -> None:
+    runs_dir = repo / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    rows = []
+    for state_file in sorted(runs_dir.glob("*/state.json"), reverse=True):
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        run_path = state_file.parent
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(state.get('updated_at', ''))}</td>"
+            f"<td>{html.escape(state.get('status', ''))}</td>"
+            f"<td>{html.escape(state.get('current_stage', ''))}</td>"
+            f"<td>{html.escape(state.get('title', run_path.name))}</td>"
+            f"<td><a href=\"{html.escape(run_path.name)}/index.html\">dashboard</a></td>"
+            f"<td><a href=\"{html.escape(run_path.name)}/report.md\">report</a></td>"
+            "</tr>"
+        )
+    body = "\n".join(rows) or "<tr><td colspan=\"6\">No runs yet.</td></tr>"
+    (runs_dir / "index.html").write_text(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FullAgent Runs</title>
+  <style>
+    body {{ margin: 24px; font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #060606; color: #f7f2df; }}
+    h1 {{ font-size: 28px; letter-spacing: 0; }}
+    table {{ width: 100%; border-collapse: collapse; background: #0d0d0b; border: 1px solid #6f5521; }}
+    th, td {{ padding: 10px; border-bottom: 1px solid #3b2d12; text-align: left; vertical-align: top; }}
+    th {{ color: #f4c542; }}
+    a {{ color: #f4c542; }}
+  </style>
+</head>
+<body>
+  <h1>FullAgent Runs</h1>
+  <table>
+    <thead><tr><th>Updated</th><th>Status</th><th>Stage</th><th>Title</th><th>Dashboard</th><th>Report</th></tr></thead>
+    <tbody>{body}</tbody>
+  </table>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+
+
+def parse_message(path: Path) -> dict[str, str]:
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    meta: dict[str, str] = {"stage": path.stem, "role": "Agent", "title": path.stem}
+    body = raw
+    if raw.startswith("---\n"):
+        _, frontmatter, body = raw.split("---\n", 2)
+        for line in frontmatter.splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                meta[key.strip()] = value.strip()
+    meta["body"] = body.strip()
+    meta["file"] = str(path)
+    return meta
+
+
+def read_preview(path: Path, limit: int) -> str:
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if len(text) > limit:
+        return text[:limit] + "\n\n... truncated ..."
+    return text
+
+
+def render_dashboard(
+    ctx: RunContext,
+    state: dict[str, Any],
+    messages: list[dict[str, str]],
+    diff_preview: str,
+    review_preview: str,
+) -> str:
+    status = html.escape(str(state.get("status", "unknown")))
+    stage = html.escape(str(state.get("current_stage", "unknown")))
+    flow = render_flow(stage)
+    message_cards = "\n".join(render_message(message) for message in messages)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FullAgent Run - {html.escape(ctx.title)}</title>
+  <style>
+    :root {{
+      --bg: #060606;
+      --ink: #f7f2df;
+      --muted: #b8a76e;
+      --line: #6f5521;
+      --panel: #0d0d0b;
+      --panel-2: #12100a;
+      --accent: #f4c542;
+      --accent-2: #61c36f;
+      --danger: #ef493f;
+      --code: #030303;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+    }}
+    header {{
+      padding: 28px 32px 20px;
+      border-bottom: 1px solid var(--line);
+      background: radial-gradient(circle at 50% 0%, #2c2107 0, #0d0d0b 34%, #050505 72%);
+    }}
+    h1 {{
+      margin: 0 0 12px;
+      font-size: 28px;
+      letter-spacing: 0;
+    }}
+    .meta {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      color: var(--muted);
+    }}
+    .pill {{
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 5px 10px;
+      background: #0a0906;
+    }}
+    main {{
+      display: grid;
+      grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+      gap: 20px;
+      padding: 20px;
+    }}
+    section {{
+      min-width: 0;
+    }}
+    .panel {{
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }}
+    h2 {{
+      margin: 0 0 10px;
+      font-size: 15px;
+      letter-spacing: 0;
+    }}
+    .flow {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(160px, 1fr));
+      gap: 14px;
+      padding: 20px 32px 8px;
+      background: #050505;
+    }}
+    .step {{
+      position: relative;
+      min-height: 134px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 28px 14px 16px;
+      background: linear-gradient(180deg, #0f0d08, #070707);
+      box-shadow: inset 0 0 0 1px rgba(244,197,66,0.12);
+    }}
+    .step::after {{
+      content: "→";
+      position: absolute;
+      right: -14px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--accent);
+      font-size: 24px;
+    }}
+    .step:nth-child(4)::after,
+    .step:nth-child(8)::after {{
+      content: "";
+    }}
+    .step.active {{
+      border-color: var(--accent);
+      box-shadow: 0 0 24px rgba(244,197,66,0.24), inset 0 0 0 1px rgba(244,197,66,0.35);
+    }}
+    .step.done {{
+      border-color: #6c9b55;
+    }}
+    .num {{
+      position: absolute;
+      top: -17px;
+      left: 50%;
+      width: 34px;
+      height: 34px;
+      transform: translateX(-50%);
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      color: #111;
+      background: var(--accent);
+      font-weight: 800;
+      box-shadow: 0 0 18px rgba(244,197,66,0.45);
+    }}
+    .icon {{
+      font-size: 26px;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }}
+    .step-title {{
+      font-size: 17px;
+      font-weight: 800;
+      margin-bottom: 4px;
+    }}
+    .step-subtitle {{
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .timeline {{
+      display: grid;
+      gap: 12px;
+    }}
+    .message {{
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 14px;
+    }}
+    .message[data-stage*="reviewer"] {{ border-left-color: var(--accent-2); }}
+    .message h3 {{
+      margin: 0 0 4px;
+      font-size: 15px;
+      letter-spacing: 0;
+    }}
+    .role {{
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 10px;
+    }}
+    pre {{
+      overflow: auto;
+      max-height: 420px;
+      border-radius: 8px;
+      padding: 12px;
+      color: #e9fff8;
+      background: var(--code);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }}
+    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    a {{ color: var(--accent); }}
+    p {{ color: var(--muted); }}
+    @media (max-width: 860px) {{
+      .flow {{ grid-template-columns: 1fr; padding: 20px 12px 8px; }}
+      .step::after {{ content: ""; }}
+      main {{ grid-template-columns: 1fr; padding: 12px; }}
+      header {{ padding: 20px 16px; }}
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{html.escape(ctx.title)}</h1>
+    <div class="meta">
+      <span class="pill">status: {status}</span>
+      <span class="pill">stage: {stage}</span>
+      <span class="pill">run: {html.escape(ctx.run_id)}</span>
+      <span class="pill">branch: {html.escape(ctx.branch)}</span>
+    </div>
+  </header>
+  <div class="flow">
+    {flow}
+  </div>
+  <main>
+    <section>
+      <div class="panel">
+        <h2>Artifacts</h2>
+        <p><a href="task.md">task.md</a></p>
+        <p><a href="brainstorm.md">brainstorm.md</a></p>
+        <p><a href="plan.md">plan.md</a></p>
+        <p><a href="test-plan.md">test-plan.md</a></p>
+        <p><a href="diff.patch">diff.patch</a></p>
+        <p><a href="review.md">review.md</a></p>
+        <p><a href="report.md">report.md</a></p>
+        <p><a href="state.json">state.json</a></p>
+      </div>
+      <div class="panel">
+        <h2>Review</h2>
+        <pre><code>{html.escape(review_preview or "No review yet.")}</code></pre>
+      </div>
+      <div class="panel">
+        <h2>Diff Preview</h2>
+        <pre><code>{html.escape(diff_preview or "No diff yet.")}</code></pre>
+      </div>
+    </section>
+    <section>
+      <div class="timeline">
+        {message_cards}
+      </div>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def render_flow(current_stage: str) -> str:
+    steps = [
+        ("0", "skill_detector", "시작", "스킬 자동 감지", "◎"),
+        ("1", "brainstormer", "브레인스토밍", "아이디어 정리 및 설계", "?"),
+        ("2", "worktree", "워크트리 만들기", "격리된 작업 공간 생성", "⑂"),
+        ("3", "planner", "계획 짜기", "작업 계획 수립", "☑"),
+        ("4", "implementer", "실행", "계획 기반 구현", "↗"),
+        ("5", "tester", "테스트 주도 개발", "RED-GREEN-REFACTOR", "</>"),
+        ("6", "reviewer", "코드 리뷰 요청", "검토 및 피드백", "⌕"),
+        ("7", "done", "브랜치 마무리", "정리 및 완료", "⚑"),
+    ]
+    order = {stage: index for index, (_, stage, _, _, _) in enumerate(steps)}
+    active_index = order.get(current_stage, order.get(stage_alias(current_stage), 0))
+    cards = []
+    for index, (num, stage, title, subtitle, icon) in enumerate(steps):
+        state = "active" if index == active_index else "done" if index < active_index else ""
+        cards.append(
+            f"""<article class="step {state}">
+  <div class="num">{html.escape(num)}</div>
+  <div class="icon">{html.escape(icon)}</div>
+  <div class="step-title">{html.escape(title)}</div>
+  <div class="step-subtitle">{html.escape(subtitle)}</div>
+</article>"""
+        )
+    return "\n".join(cards)
+
+
+def stage_alias(stage: str) -> str:
+    aliases = {
+        "task": "skill_detector",
+        "diff": "reviewer",
+        "test_writer": "tester",
+        "fixer": "tester",
+        "answerer": "implementer",
+        "commit": "done",
+        "pr": "done",
+    }
+    return aliases.get(stage, stage)
+
+
+def render_message(message: dict[str, str]) -> str:
+    return f"""<article class="message" data-stage="{html.escape(message.get("stage", ""))}">
+  <h3>{html.escape(message.get("title", "Message"))}</h3>
+  <div class="role">{html.escape(message.get("role", "Agent"))} · {html.escape(message.get("created_at", ""))}</div>
+  <pre><code>{html.escape(message.get("body", ""))}</code></pre>
+</article>"""
+
+
+def run(
+    command: list[str],
+    cwd: Path,
+    *,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

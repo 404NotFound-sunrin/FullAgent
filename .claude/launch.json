@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "pm-dashboard-demo",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["pm_dashboard.py", "--demo", "--port", "8787"],
+      "port": 8787
+    }
+  ]
+}
