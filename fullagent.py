@@ -61,6 +61,20 @@ DEFAULT_CONFIG = {
     },
 }
 
+PLACEHOLDER_TASK_PATTERNS = [
+    r"^만들고\s*싶은\s*것?\s*설명$",
+    r"^뭘\s*만들고\s*싶은지\s*설명$",
+    r"^describe\s+what\s+i\s+want\s+to\s+(build|make|create)$",
+    r"^explain\s+what\s+i\s+want\s+to\s+(build|make|create)$",
+    r"^what\s+i\s+want\s+to\s+(build|make|create)$",
+    r"^(todo|tbd|placeholder)$",
+    r"^\.+$",
+    r"^<your real task>$",
+    r"^작업\s*내용$",
+    r"^태스크$",
+    r"^만들고\s*싶은\s*것$",
+]
+
 
 @dataclass(frozen=True)
 class RunContext:
@@ -134,6 +148,9 @@ def main() -> int:
     update_state(ctx, "created", "task")
     write_task(ctx, task)
     add_message(ctx, "user", "User", "Hackathon Brief", task)
+
+    if not args.overnight and not args.brief and not args.design and is_placeholder_task(args.task):
+        return finish_needs_input(ctx, config, args)
 
     update_state(ctx, "running", "skill_detector")
     run_stage("skill_detector", ctx, config, required=False)
@@ -433,6 +450,14 @@ def summarize_title(task: str) -> str:
     return "-".join(words[:8]) or "task"
 
 
+def is_placeholder_task(raw_task: str) -> bool:
+    normalized = re.sub(r"\s+", " ", raw_task.strip())
+    return any(
+        re.fullmatch(pattern, normalized, flags=re.IGNORECASE)
+        for pattern in PLACEHOLDER_TASK_PATTERNS
+    )
+
+
 def make_run_id(title: str) -> str:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     slug = re.sub(r"[^A-Za-z0-9가-힣-]+", "-", title).strip("-").lower()
@@ -657,6 +682,56 @@ def finish(
     write_runs_index(ctx.repo)
     print(ctx.report_file)
     return 0 if status == "approved" else 1
+
+
+def finish_needs_input(
+    ctx: RunContext,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+) -> int:
+    add_message(
+        ctx,
+        "orchestrator",
+        "FullAgent",
+        "Needs Input",
+        "The task looks like a placeholder or meta-request rather than a feature "
+        "spec, so FullAgent stopped before creating a worktree or running any agents.",
+    )
+    report = [
+        f"# FullAgent Report: {ctx.title}",
+        "",
+        "- Status: `needs_input`",
+        f"- Run ID: `{ctx.run_id}`",
+        f"- Task: `{ctx.task_file}`",
+        f"- Dashboard: `{ctx.dashboard_file}`",
+        "",
+        "## Why this stopped",
+        "",
+        "The task text matched a known placeholder/meta phrase (e.g. \"describe "
+        "what I want to build\") instead of a real product request, so FullAgent "
+        "did not create a worktree or run Skill Detector, Brainstormer, Planner, "
+        "or Codex, to avoid inventing scope.",
+        "",
+        "## Next steps",
+        "",
+        "1. Copy `templates/brief.md` to `brief.md` and fill in Product Goal, "
+        "Target User, Must-Have Flow, and Acceptance Criteria.",
+        "2. Re-run:",
+        "",
+        "   ```bash",
+        "   python3 fullagent.py \"<your real task>\" --brief ./brief.md",
+        "   ```",
+        "",
+        "   Add `--design ./design.md` if you also have design notes, or "
+        "`--overnight` to run unattended even on a vague task.",
+        "",
+    ]
+    ctx.report_file.write_text("\n".join(report), encoding="utf-8")
+    update_state(ctx, "needs_input", "task")
+    write_dashboard(ctx)
+    write_runs_index(ctx.repo)
+    print(ctx.report_file)
+    return 0
 
 
 def run_stage(

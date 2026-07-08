@@ -94,6 +94,9 @@ Each run writes artifacts under `runs/<run-id>/`:
 - `review.md`
 - `report.md`
 
+Runs can end with `needs_input` when the task is a placeholder; fill out
+`templates/brief.md` and re-run with `--brief`.
+
 Open `runs/<run-id>/index.html` in a browser to see the collaboration timeline,
 status, review output, and diff preview.
 Open `runs/index.html` to browse all runs.
