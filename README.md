@@ -147,6 +147,26 @@ The intended use is:
 review feedback loops. Keep both finite so an overnight run fails with a useful
 report instead of spinning forever.
 
+## Arena Mode (parallel candidates)
+
+```bash
+python3 fullagent.py "Build the feature" --candidates 3
+```
+
+Arena mode runs the same task as N parallel candidate implementations, each in
+its own git worktree with a different approach directive from `approach_hints`
+(simplicity-first, robustness-first, test-structure-first by default). Every
+candidate goes through the full pipeline — plan, tests, implementation, fix
+loops, and review. When all candidates finish, Claude Judge compares their
+diffs and gate results (`prompts/claude-judge.md`) and emits `WINNER: <id>`.
+If the judge output is unparseable, FullAgent falls back to ranking by status
+(`approved` > `review_rejected` > `tests_failed`) and fewest fix attempts.
+
+The arena report lists every candidate and the winner's worktree and branch.
+Merge the winning branch manually; `--commit`/`--pr` are ignored in arena mode.
+Pass `--cleanup-losers` to delete losing worktrees and branches automatically.
+Costs scale with N: three candidates means roughly three times the API usage.
+
 ## Agent Q&A Loop
 
 Codex Test Writer and Codex Implementer may ask instead of guessing. When a

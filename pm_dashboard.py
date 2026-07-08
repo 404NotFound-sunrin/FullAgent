@@ -36,6 +36,7 @@ AGENTS = [
     {"stage": "fixer", "name": "Fixer", "owner": "Codex", "desc": "실패 테스트 수리"},
     {"stage": "reviewer", "name": "Reviewer", "owner": "Claude", "desc": "diff 승인·거절"},
     {"stage": "review_fixer", "name": "Review Fixer", "owner": "Codex", "desc": "리뷰 피드백 반영"},
+    {"stage": "judge", "name": "Judge", "owner": "Claude", "desc": "아레나 승자 선정"},
 ]
 
 # Canonical pipeline used for progress. Sub-stages map onto it via ALIAS.
@@ -56,6 +57,8 @@ ALIAS = {
     "diff": "reviewer",
     "review_fixer": "reviewer",
     "answerer": "implementer",
+    "arena": "implementer",
+    "judge": "reviewer",
     "commit": "done",
     "pr": "done",
 }
@@ -414,6 +417,7 @@ const STAGE_LABEL = {
   task: "태스크", skill_detector: "스킬 감지", worktree: "워크트리", brainstormer: "브레인스토밍",
   planner: "계획", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
   fixer: "수리", diff: "diff 생성", reviewer: "리뷰", review_fixer: "리뷰 반영",
+  arena: "아레나 병렬 실행", judge: "심사",
   commit: "커밋", pr: "PR", done: "완료",
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));

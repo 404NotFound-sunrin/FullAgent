@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,9 +43,15 @@ DEFAULT_CONFIG = {
         "fixer": "",
         "reviewer": "",
         "review_fixer": "",
+        "judge": "",
         "commit": "git add -A && git commit -m {quoted_title}",
         "pr": "",
     },
+    "approach_hints": [
+        "단순함과 가독성을 최우선으로 하라. 최소한의 코드로 요구사항을 정확히 채워라.",
+        "견고함을 최우선으로 하라. 엣지 케이스, 입력 검증, 실패 시나리오를 방어적으로 처리하라.",
+        "테스트 주도와 구조를 최우선으로 하라. 커버리지를 넓히고 관심사를 분리하라.",
+    ],
     "roles": {
         "skill_detector": "FullAgent Skill Detector",
         "brainstormer": "Claude Brainstormer",
@@ -56,6 +63,7 @@ DEFAULT_CONFIG = {
         "fixer": "Codex Fixer",
         "reviewer": "Claude Reviewer",
         "review_fixer": "Codex Review Fixer",
+        "judge": "Claude Judge",
         "commit": "Git Committer",
         "pr": "GitHub Publisher",
     },
@@ -117,30 +125,16 @@ def main() -> int:
 
     task = compose_task(args)
     title = args.title or summarize_title(task)
-    run_id = make_run_id(title)
-    run_dir = repo / "runs" / run_id
-    worktree_root = (repo / config["worktree_dir"]).resolve()
-    worktree = worktree_root / run_id
-    branch = f"codex/{run_id}"
-    ctx = RunContext(
-        repo=repo,
-        run_id=run_id,
-        run_dir=run_dir,
-        worktree=worktree,
-        task_file=run_dir / "task.md",
-        brainstorm_file=run_dir / "brainstorm.md",
-        plan_file=run_dir / "plan.md",
-        test_plan_file=run_dir / "test-plan.md",
-        diff_file=run_dir / "diff.patch",
-        review_file=run_dir / "review.md",
-        report_file=run_dir / "report.md",
-        state_file=run_dir / "state.json",
-        dashboard_file=run_dir / "index.html",
-        messages_dir=run_dir / "messages",
-        snapshots_dir=run_dir / "snapshots",
-        title=title,
-        branch=branch,
-    )
+
+    if args.candidates:
+        if args.candidates < 2:
+            raise SystemExit("--candidates needs at least 2")
+        if args.dry_run:
+            raise SystemExit("--candidates cannot be combined with --dry-run")
+        return run_arena(repo, config, args, task, title)
+
+    run_id = args.run_id or make_run_id(title)
+    ctx = build_run_context(repo, config, run_id, title)
 
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
@@ -246,6 +240,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--commit", action="store_true", help="Commit approved changes.")
     parser.add_argument("--pr", action="store_true", help="Create a PR after commit.")
     parser.add_argument(
+        "--candidates",
+        type=int,
+        default=0,
+        help="Arena mode: run N parallel candidate implementations in separate worktrees, then judge the best.",
+    )
+    parser.add_argument(
+        "--cleanup-losers",
+        action="store_true",
+        help="Arena mode: remove losing candidates' worktrees and branches after judging.",
+    )
+    parser.add_argument("--approach", help=argparse.SUPPRESS)
+    parser.add_argument("--run-id", help=argparse.SUPPRESS)
+    parser.add_argument(
         "--cleanup-worktree",
         action="store_true",
         help="Remove the worktree after the run finishes.",
@@ -258,6 +265,17 @@ def parse_args() -> argparse.Namespace:
 
 def compose_task(args: argparse.Namespace) -> str:
     parts = ["# User Request", "", args.task.strip()]
+    if getattr(args, "approach", None):
+        parts.extend(
+            [
+                "",
+                "# Approach Directive",
+                "",
+                args.approach.strip(),
+                "",
+                "You are one of several parallel candidate implementations of the same task. Follow this directive so your solution is distinct.",
+            ]
+        )
     if args.overnight:
         parts.extend(
             [
@@ -316,6 +334,7 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         "codex-test-writer.md",
         "codex-implementer.md",
         "claude-answerer.md",
+        "claude-judge.md",
         "codex-fixer.md",
         "codex-review-fixer.md",
         "claude-reviewer.md",
@@ -630,6 +649,7 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any]) -> bool:
 
 
 def write_diff(ctx: RunContext) -> None:
+    run(["git", "add", "-A", "-N"], ctx.worktree)
     result = run(["git", "diff", "--binary"], ctx.worktree, capture=True)
     ctx.diff_file.write_text(result.stdout, encoding="utf-8")
     add_message(
@@ -734,6 +754,227 @@ def finish_needs_input(
     return 0
 
 
+ARENA_STATUS_RANK = {
+    "approved": 0,
+    "review_rejected": 1,
+    "tests_failed": 2,
+    "failed": 3,
+    "interrupted": 4,
+}
+
+
+def build_run_context(repo: Path, config: dict[str, Any], run_id: str, title: str) -> RunContext:
+    run_dir = repo / "runs" / run_id
+    worktree_root = (repo / config["worktree_dir"]).resolve()
+    return RunContext(
+        repo=repo,
+        run_id=run_id,
+        run_dir=run_dir,
+        worktree=worktree_root / run_id,
+        task_file=run_dir / "task.md",
+        brainstorm_file=run_dir / "brainstorm.md",
+        plan_file=run_dir / "plan.md",
+        test_plan_file=run_dir / "test-plan.md",
+        diff_file=run_dir / "diff.patch",
+        review_file=run_dir / "review.md",
+        report_file=run_dir / "report.md",
+        state_file=run_dir / "state.json",
+        dashboard_file=run_dir / "index.html",
+        messages_dir=run_dir / "messages",
+        snapshots_dir=run_dir / "snapshots",
+        title=title,
+        branch=f"codex/{run_id}",
+    )
+
+
+def run_arena(
+    repo: Path,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    task: str,
+    title: str,
+) -> int:
+    """Run N candidate implementations in parallel worktrees, then judge the best diff."""
+    count = args.candidates
+    arena_id = make_run_id(f"arena-{title}")
+    ctx = build_run_context(repo, config, arena_id, f"아레나: {title}")
+    ctx.run_dir.mkdir(parents=True, exist_ok=False)
+    ctx.messages_dir.mkdir(parents=True, exist_ok=True)
+    ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    write_task(ctx, task)
+
+    hints = config.get("approach_hints") or DEFAULT_CONFIG["approach_hints"]
+    children: list[tuple[str, subprocess.Popen[bytes], Any]] = []
+    child_ids = [f"{arena_id}-c{index + 1}" for index in range(count)]
+    update_state(ctx, "running", "arena", {"arena_children": child_ids})
+    add_message(
+        ctx,
+        "arena",
+        "FullAgent Arena",
+        f"Arena Started: {count} candidates",
+        "\n".join(
+            f"- `{cid}`: {hints[index % len(hints)]}"
+            for index, cid in enumerate(child_ids)
+        ),
+    )
+
+    for index, cid in enumerate(child_ids):
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            args.task,
+            "--run-id",
+            cid,
+            "--title",
+            f"{title}-후보{index + 1}",
+            "--approach",
+            hints[index % len(hints)],
+        ]
+        if args.overnight:
+            command.append("--overnight")
+        if args.brief:
+            command.extend(["--brief", args.brief])
+        if args.design:
+            command.extend(["--design", args.design])
+        log = open(ctx.run_dir / f"candidate-{index + 1}.log", "wb")
+        children.append(
+            (cid, subprocess.Popen(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT), log)
+        )
+        # Stagger launches so concurrent `git worktree add` calls don't race.
+        time.sleep(2)
+
+    candidates = []
+    for index, (cid, proc, log) in enumerate(children, start=1):
+        proc.wait()
+        log.close()
+        child_state: dict[str, Any] = {}
+        state_file = repo / "runs" / cid / "state.json"
+        if state_file.exists():
+            child_state = json.loads(state_file.read_text(encoding="utf-8"))
+        diff_file = repo / "runs" / cid / "diff.patch"
+        diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ""
+        candidates.append(
+            {
+                "run_id": cid,
+                "index": index,
+                "status": child_state.get("status", "failed"),
+                "fix_attempts": child_state.get("fix_attempt", 0),
+                "review_attempts": child_state.get("review_attempt", 0),
+                "question_rounds": child_state.get("question_round", 0),
+                "worktree": child_state.get("worktree", ""),
+                "diff": diff_text,
+            }
+        )
+        add_message(
+            ctx,
+            "arena",
+            "FullAgent Arena",
+            f"Candidate Finished: {cid}",
+            f"Status: `{candidates[-1]['status']}` · diff {len(diff_text)} bytes",
+        )
+
+    candidates_file = ctx.run_dir / "candidates.md"
+    sections = [f"# Candidates for: {title}", "", f"Task:\n\n{task}", ""]
+    for candidate in candidates:
+        sections.extend(
+            [
+                f"## Candidate {candidate['run_id']}",
+                "",
+                f"- status: {candidate['status']}",
+                f"- fix attempts: {candidate['fix_attempts']}"
+                f" · review attempts: {candidate['review_attempts']}"
+                f" · question rounds: {candidate['question_rounds']}",
+                f"- diff bytes: {len(candidate['diff'])}",
+                "",
+                "```diff",
+                candidate["diff"][:15000] or "(empty diff)",
+                "```",
+                "",
+            ]
+        )
+    candidates_file.write_text("\n".join(sections), encoding="utf-8")
+
+    judge_text = ""
+    if config["commands"].get("judge"):
+        update_state(ctx, "running", "judge")
+        result = run_stage("judge", ctx, config, required=False, check=False)
+        judge_file = ctx.run_dir / "judge.md"
+        if judge_file.exists():
+            judge_text = judge_file.read_text(encoding="utf-8", errors="replace")
+        judge_text += "\n" + result.stdout
+
+    winner = None
+    match = re.search(r"WINNER:\s*(\S+)", judge_text)
+    if match:
+        winner = next((c for c in candidates if c["run_id"] == match.group(1).strip("`")), None)
+    if winner is None:
+        winner = min(
+            candidates,
+            key=lambda c: (ARENA_STATUS_RANK.get(c["status"], 9), c["fix_attempts"], c["index"]),
+        )
+        reason = "judge output had no parseable WINNER; fell back to status ranking"
+    else:
+        reason = "selected by judge"
+    add_message(
+        ctx,
+        "judge",
+        role_name(config, "judge"),
+        f"Winner: {winner['run_id']}",
+        f"{reason}\n\n{judge_text.strip()[:4000]}",
+    )
+
+    if args.cleanup_losers:
+        for candidate in candidates:
+            if candidate["run_id"] == winner["run_id"] or not candidate["worktree"]:
+                continue
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", candidate["worktree"]],
+                cwd=repo,
+                check=False,
+            )
+            subprocess.run(
+                ["git", "branch", "-D", f"codex/{candidate['run_id']}"],
+                cwd=repo,
+                check=False,
+            )
+
+    final_status = winner["status"]
+    report = [
+        f"# FullAgent Arena Report: {title}",
+        "",
+        f"- Winner: `{winner['run_id']}` ({reason})",
+        f"- Winner status: `{final_status}`",
+        f"- Winner worktree: `{winner['worktree']}`",
+        f"- Winner branch: `codex/{winner['run_id']}`",
+        "",
+        "## Candidates",
+        "",
+    ]
+    for candidate in candidates:
+        marker = "🏆 " if candidate["run_id"] == winner["run_id"] else ""
+        report.append(
+            f"- {marker}`{candidate['run_id']}`: {candidate['status']}"
+            f" · fix {candidate['fix_attempts']} · review {candidate['review_attempts']}"
+            f" · diff {len(candidate['diff'])} bytes"
+        )
+    report.extend(
+        [
+            "",
+            "## Next Steps",
+            "",
+            "- Inspect the winner worktree and merge its branch if you like it.",
+            "- Candidate details live under `runs/<candidate-id>/`.",
+            "",
+        ]
+    )
+    ctx.report_file.write_text("\n".join(report), encoding="utf-8")
+    update_state(ctx, final_status, "done", {"winner": winner["run_id"]})
+    write_dashboard(ctx)
+    write_runs_index(repo)
+    print(ctx.report_file)
+    return 0 if final_status == "approved" else 1
+
+
 def run_stage(
     name: str,
     ctx: RunContext,
@@ -824,12 +1065,15 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
+        "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
+        "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
         "skill_detector_prompt": shlex.quote(str(ctx.repo / "prompts" / "skill-detector.md")),
         "brainstormer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-brainstormer.md")),
         "planner_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-planner.md")),
         "test_writer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-test-writer.md")),
         "implementer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-implementer.md")),
         "answerer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-answerer.md")),
+        "judge_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-judge.md")),
         "fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-fixer.md")),
         "reviewer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-reviewer.md")),
         "review_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-review-fixer.md")),
@@ -880,6 +1124,13 @@ def auto_detect_skills(ctx: RunContext, task: str) -> None:
 def snapshot_worktree(ctx: RunContext, label: str) -> None:
     if not ctx.worktree.exists():
         return
+    # Intent-to-add so newly created files show up in git diff.
+    subprocess.run(
+        ["git", "add", "-A", "-N"],
+        cwd=ctx.worktree,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     diff = subprocess.run(
         ["git", "diff", "--binary"],
         cwd=ctx.worktree,
@@ -1330,6 +1581,8 @@ def stage_alias(stage: str) -> str:
         "test_writer": "tester",
         "fixer": "tester",
         "answerer": "implementer",
+        "arena": "implementer",
+        "judge": "reviewer",
         "commit": "done",
         "pr": "done",
     }
