@@ -167,6 +167,29 @@ Merge the winning branch manually; `--commit`/`--pr` are ignored in arena mode.
 Pass `--cleanup-losers` to delete losing worktrees and branches automatically.
 Costs scale with N: three candidates means roughly three times the API usage.
 
+## Shard Mode (divide and conquer)
+
+```bash
+python3 fullagent.py "Build the feature set" --shards 3
+```
+
+Shard mode is the complement of arena mode: instead of N competing versions of
+the same task, Claude Splitter divides the task into up to N independent
+shards that must touch disjoint files (`prompts/claude-splitter.md`). Each
+shard runs the full pipeline in its own worktree in parallel (with `--fast`,
+since the shard spec is already precise). When every shard is approved,
+FullAgent commits each shard branch, merges them into a fresh integration
+worktree, resolves conflicts with Codex Merge Fixer if needed, re-runs the
+test suite on the combined result, and requests one final integration review.
+The result lands on a `codex/<run-id>-integrated` branch.
+
+Failure statuses: `shards_failed` (a shard did not get approved),
+`merge_failed` (conflicts could not be resolved). Shard worktrees are cleaned
+up automatically after a successful integration.
+
+`--fast` also works standalone: it skips the brainstormer stage when the task
+is already a precise spec.
+
 ## Agent Q&A Loop
 
 Codex Test Writer and Codex Implementer may ask instead of guessing. When a

@@ -14,7 +14,9 @@
     "fixer": 1800,
     "reviewer": 900,
     "review_fixer": 1800,
-    "judge": 900
+    "judge": 900,
+    "splitter": 900,
+    "merge_fixer": 1800
   },
   "approach_hints": [
     "단순함과 가독성을 최우선으로 하라. 최소한의 코드로 요구사항을 정확히 채워라.",
@@ -35,6 +37,8 @@
     "reviewer": "claude --print \"$(cat {reviewer_prompt})\\n\\nTASK:\\n$(cat {task_file})\\n\\nPLAN:\\n$(cat {plan_file})\\n\\nDIFF:\\n$(cat {diff_file})\" > {review_file}",
     "review_fixer": "codex exec --cd {worktree} \"$(cat {review_fixer_prompt})\\n\\nTASK:\\n$(cat {task_file})\\n\\nPLAN:\\n$(cat {plan_file})\\n\\nREVIEW:\\n$(cat {review_file})\\n\\nATTEMPT: {attempt}\"",
     "judge": "claude --print \"$(cat {judge_prompt})\\n\\nCANDIDATES:\\n$(cat {candidates_file})\" > {judge_file}",
+    "splitter": "claude --print \"$(cat {splitter_prompt})\\n\\nTASK:\\n$(cat {task_file})\" > {shards_file}",
+    "merge_fixer": "codex exec --cd {worktree} \"$(cat {merge_fixer_prompt})\\n\\nTASK:\\n$(cat {task_file})\"",
     "commit": "git add -A && git commit -m {quoted_title}",
     "pr": "gh pr create --draft --title {quoted_title} --body-file {report_file}"
   }

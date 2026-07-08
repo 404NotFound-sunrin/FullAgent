@@ -38,6 +38,8 @@ AGENTS = [
     {"stage": "reviewer", "name": "Reviewer", "owner": "Claude", "desc": "diff 승인·거절"},
     {"stage": "review_fixer", "name": "Review Fixer", "owner": "Codex", "desc": "리뷰 피드백 반영"},
     {"stage": "judge", "name": "Judge", "owner": "Claude", "desc": "아레나 승자 선정"},
+    {"stage": "splitter", "name": "Splitter", "owner": "Claude", "desc": "태스크 샤드 분할"},
+    {"stage": "merge_fixer", "name": "Merge Fixer", "owner": "Codex", "desc": "머지 충돌 해결"},
 ]
 
 # Canonical pipeline used for progress. Sub-stages map onto it via ALIAS.
@@ -60,11 +62,15 @@ ALIAS = {
     "answerer": "implementer",
     "arena": "implementer",
     "judge": "reviewer",
+    "splitter": "planner",
+    "shard": "implementer",
+    "merge": "tester",
+    "merge_fixer": "tester",
     "commit": "done",
     "pr": "done",
 }
 
-FAILED_STATUSES = {"failed", "tests_failed", "review_rejected", "interrupted"}
+FAILED_STATUSES = {"failed", "tests_failed", "review_rejected", "interrupted", "shards_failed", "merge_failed"}
 STALE_AFTER_SECONDS = 20 * 60
 
 
@@ -550,6 +556,7 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
 const STATUS_LABEL = {
   running: "진행 중", approved: "승인", failed: "실패", tests_failed: "테스트 실패",
   review_rejected: "리뷰 거절", interrupted: "중단", created: "생성됨", dry_run_ready: "드라이런",
+  needs_input: "입력 필요", shards_failed: "샤드 실패", merge_failed: "머지 실패",
 };
 const AGENT_LABEL = { working: "작업 중", waiting: "대기", done: "이번 런 완료", idle: "유휴", asking: "질문 대기 중" };
 const STAGE_LABEL = {
@@ -557,6 +564,7 @@ const STAGE_LABEL = {
   planner: "계획", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
   fixer: "수리", diff: "diff 생성", reviewer: "리뷰", review_fixer: "리뷰 반영",
   arena: "아레나 병렬 실행", judge: "심사",
+  splitter: "샤드 분할", shard: "샤드 병렬 실행", merge: "통합 머지", merge_fixer: "충돌 해결",
   commit: "커밋", pr: "PR", done: "완료",
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));

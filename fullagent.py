@@ -12,13 +12,15 @@ import argparse
 import datetime as dt
 import html
 import json
+import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,8 @@ DEFAULT_CONFIG = {
         "reviewer": "",
         "review_fixer": "",
         "judge": "",
+        "splitter": "",
+        "merge_fixer": "",
         "commit": "git add -A && git commit -m {quoted_title}",
         "pr": "",
     },
@@ -64,6 +68,8 @@ DEFAULT_CONFIG = {
         "reviewer": "Claude Reviewer",
         "review_fixer": "Codex Review Fixer",
         "judge": "Claude Judge",
+        "splitter": "Claude Splitter",
+        "merge_fixer": "Codex Merge Fixer",
         "commit": "Git Committer",
         "pr": "GitHub Publisher",
     },
@@ -126,12 +132,20 @@ def main() -> int:
     task = compose_task(args)
     title = args.title or summarize_title(task)
 
+    if args.candidates and args.shards:
+        raise SystemExit("--candidates and --shards cannot be combined")
     if args.candidates:
         if args.candidates < 2:
             raise SystemExit("--candidates needs at least 2")
         if args.dry_run:
             raise SystemExit("--candidates cannot be combined with --dry-run")
         return run_arena(repo, config, args, task, title)
+    if args.shards:
+        if args.shards < 2:
+            raise SystemExit("--shards needs at least 2")
+        if args.dry_run:
+            raise SystemExit("--shards cannot be combined with --dry-run")
+        return run_shards(repo, config, args, task, title)
 
     run_id = args.run_id or make_run_id(title)
     ctx = build_run_context(repo, config, run_id, title)
@@ -159,9 +173,10 @@ def main() -> int:
             status = "dry_run_ready"
             return finish(ctx, status, config, args)
 
-        update_state(ctx, "running", "brainstormer")
-        run_stage("brainstormer", ctx, config, required=False)
-        capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
+        if not args.fast:
+            update_state(ctx, "running", "brainstormer")
+            run_stage("brainstormer", ctx, config, required=False)
+            capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
 
         update_state(ctx, "running", "planner")
         run_stage("planner", ctx, config, required=True)
@@ -250,6 +265,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Arena mode: remove losing candidates' worktrees and branches after judging.",
     )
+    parser.add_argument(
+        "--shards",
+        type=int,
+        default=0,
+        help="Shard mode: split the task into up to N independent parts, implement each in a parallel worktree, then merge, test, and review the integrated result.",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Skip the brainstormer stage. Use when the task is already a precise spec.",
+    )
     parser.add_argument("--approach", help=argparse.SUPPRESS)
     parser.add_argument("--run-id", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -335,6 +361,8 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         "codex-implementer.md",
         "claude-answerer.md",
         "claude-judge.md",
+        "claude-splitter.md",
+        "codex-merge-fixer.md",
         "codex-fixer.md",
         "codex-review-fixer.md",
         "claude-reviewer.md",
@@ -609,11 +637,11 @@ def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
     return approved
 
 
-def run_review_loop(ctx: RunContext, config: dict[str, Any]) -> bool:
+def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "HEAD") -> bool:
     max_attempts = int(config.get("max_review_attempts", 2))
     for attempt in range(max_attempts + 1):
         update_state(ctx, "running", "diff", {"review_attempt": attempt + 1})
-        write_diff(ctx)
+        write_diff(ctx, base=diff_base)
 
         update_state(ctx, "running", "reviewer", {"review_attempt": attempt + 1})
         approved = run_reviewer(ctx, config)
@@ -648,9 +676,9 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any]) -> bool:
     return False
 
 
-def write_diff(ctx: RunContext) -> None:
+def write_diff(ctx: RunContext, base: str = "HEAD") -> None:
     run(["git", "add", "-A", "-N"], ctx.worktree)
-    result = run(["git", "diff", "--binary"], ctx.worktree, capture=True)
+    result = run(["git", "diff", "--binary", base], ctx.worktree, capture=True)
     ctx.diff_file.write_text(result.stdout, encoding="utf-8")
     add_message(
         ctx,
@@ -975,6 +1003,188 @@ def run_arena(
     return 0 if final_status == "approved" else 1
 
 
+def parse_shards(text: str) -> list[dict[str, str]]:
+    shards = []
+    for block in re.split(r"(?m)^## Shard ", text)[1:]:
+        header, _, body = block.partition("\n")
+        _, _, shard_title = header.partition(":")
+        shards.append({"title": shard_title.strip() or header.strip(), "body": body.strip()})
+    return shards
+
+
+def run_shards(
+    repo: Path,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    task: str,
+    title: str,
+) -> int:
+    """Split the task into independent shards, implement in parallel worktrees, then merge."""
+    if not config["commands"].get("splitter"):
+        raise SystemExit("Shard mode needs commands.splitter in fullagent.json")
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True, stdout=subprocess.PIPE
+    ).stdout.strip()
+    shard_run_id = make_run_id(f"shards-{title}")
+    ctx = build_run_context(repo, config, shard_run_id, f"샤드: {title}")
+    ctx.run_dir.mkdir(parents=True, exist_ok=False)
+    ctx.messages_dir.mkdir(parents=True, exist_ok=True)
+    ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    write_task(
+        ctx,
+        f"{task}\n\n# Shard Constraint\n\n최대 {args.shards}개의 독립 조각으로 분할하라. "
+        "각 조각은 서로 다른 파일만 수정해야 하며, 조각 간 순서 의존이 없어야 한다.",
+    )
+
+    update_state(ctx, "running", "splitter")
+    run_stage("splitter", ctx, config, required=True)
+    shards_file = ctx.run_dir / "shards.md"
+    shards = parse_shards(
+        shards_file.read_text(encoding="utf-8", errors="replace") if shards_file.exists() else ""
+    )[: args.shards]
+    if not shards:
+        add_message(ctx, "splitter", role_name(config, "splitter"), "Split Failed",
+                    "Splitter produced no `## Shard N: ...` sections.")
+        update_state(ctx, "failed", "done")
+        write_dashboard(ctx)
+        write_runs_index(repo)
+        return 1
+    add_message(
+        ctx, "splitter", role_name(config, "splitter"), f"Split into {len(shards)} shards",
+        "\n".join(f"- {shard['title']}" for shard in shards),
+    )
+
+    children = []
+    child_ids = [f"{shard_run_id}-s{index + 1}" for index in range(len(shards))]
+    update_state(ctx, "running", "shard", {"shard_children": child_ids})
+    for index, (cid, shard) in enumerate(zip(child_ids, shards), start=1):
+        shard_task = (
+            f"{shard['body']}\n\n# 전체 목표 (참고용, 다른 조각은 구현하지 말 것)\n\n{args.task}"
+        )
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            shard_task,
+            "--run-id", cid,
+            "--title", f"{title}-샤드{index}-{shard['title'][:20]}",
+            "--fast",
+        ]
+        log = open(ctx.run_dir / f"shard-{index}.log", "wb")
+        children.append(
+            (cid, shard, subprocess.Popen(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT), log)
+        )
+        time.sleep(2)
+
+    results = []
+    for index, (cid, shard, proc, log) in enumerate(children, start=1):
+        proc.wait()
+        log.close()
+        state_file = repo / "runs" / cid / "state.json"
+        status = "failed"
+        worktree = ""
+        if state_file.exists():
+            child_state = json.loads(state_file.read_text(encoding="utf-8"))
+            status = child_state.get("status", "failed")
+            worktree = child_state.get("worktree", "")
+        results.append({"run_id": cid, "title": shard["title"], "status": status, "worktree": worktree})
+        add_message(ctx, "shard", "FullAgent Shards", f"Shard Finished: {shard['title']}",
+                    f"`{cid}` → `{status}`")
+
+    failed = [r for r in results if r["status"] != "approved"]
+    if failed:
+        report_shards(ctx, repo, results, None, "shards_failed", base_sha)
+        return 1
+
+    # Commit each shard branch, then merge them into one integration worktree.
+    for result in results:
+        subprocess.run(["git", "add", "-A"], cwd=result["worktree"], check=True)
+        subprocess.run(
+            ["git", "commit", "-m", f"Shard: {result['title']}"],
+            cwd=result["worktree"], check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    update_state(ctx, "running", "merge")
+    integrated_branch = f"codex/{shard_run_id}-integrated"
+    integration = ctx.worktree
+    integration.parent.mkdir(parents=True, exist_ok=True)
+    run(["git", "worktree", "add", "-b", integrated_branch, str(integration), base_sha], repo)
+    integration_ctx = replace(ctx, branch=integrated_branch)
+    for result in results:
+        merge = subprocess.run(
+            ["git", "merge", "--no-edit", f"codex/{result['run_id']}"],
+            cwd=integration, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if merge.returncode != 0:
+            add_message(ctx, "merge", "FullAgent Shards", f"Merge Conflict: {result['title']}",
+                        merge.stdout)
+            if config["commands"].get("merge_fixer"):
+                update_state(ctx, "running", "merge_fixer")
+                run_stage("merge_fixer", integration_ctx, config, required=True, check=False)
+                conflict = subprocess.run(
+                    ["git", "diff", "--check"], cwd=integration,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(["git", "add", "-A"], cwd=integration, check=True)
+                commit = subprocess.run(
+                    ["git", "commit", "--no-edit"], cwd=integration,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                if conflict.returncode != 0 or commit.returncode != 0:
+                    report_shards(ctx, repo, results, None, "merge_failed", base_sha)
+                    return 1
+            else:
+                report_shards(ctx, repo, results, None, "merge_failed", base_sha)
+                return 1
+    snapshot_worktree(integration_ctx, "08-merged")
+
+    tests_ok = run_tests_with_fixes(integration_ctx, config)
+    if not tests_ok:
+        report_shards(ctx, repo, results, integrated_branch, "tests_failed", base_sha)
+        return 1
+    approved = run_review_loop(integration_ctx, config, diff_base=base_sha)
+    status = "approved" if approved else "review_rejected"
+
+    # Shard worktrees are merged; tidy them up and keep only the integrated one.
+    if approved:
+        for result in results:
+            subprocess.run(["git", "worktree", "remove", "--force", result["worktree"]],
+                           cwd=repo, check=False)
+    report_shards(ctx, repo, results, integrated_branch, status, base_sha)
+    return 0 if approved else 1
+
+
+def report_shards(
+    ctx: RunContext,
+    repo: Path,
+    results: list[dict[str, str]],
+    integrated_branch: str | None,
+    status: str,
+    base_sha: str,
+) -> None:
+    report = [
+        f"# FullAgent Shard Report: {ctx.title}",
+        "",
+        f"- Status: `{status}`",
+        f"- Base commit: `{base_sha[:12]}`",
+        f"- Integrated branch: `{integrated_branch or '(merge not reached)'}`",
+        f"- Integrated worktree: `{ctx.worktree}`",
+        "",
+        "## Shards",
+        "",
+    ]
+    for result in results:
+        report.append(f"- `{result['run_id']}` {result['title']}: {result['status']}")
+    report.extend(["", "## Next Steps", "",
+                   "- Review `diff.patch` and merge the integrated branch if approved.", ""])
+    ctx.report_file.write_text("\n".join(report), encoding="utf-8")
+    update_state(ctx, status, "done", {"integrated_branch": integrated_branch or ""})
+    write_dashboard(ctx)
+    write_runs_index(repo)
+    print(ctx.report_file)
+
+
 def run_stage(
     name: str,
     ctx: RunContext,
@@ -1002,29 +1212,34 @@ def run_stage(
         "Stage Started",
         f"Command:\n\n```bash\n{rendered}\n```",
     )
+    # start_new_session puts the stage in its own process group, so a timeout
+    # or Ctrl-C kills grandchildren (claude/codex) too instead of orphaning them.
+    process = subprocess.Popen(
+        rendered,
+        cwd=stage_cwd(ctx),
+        shell=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        result = subprocess.run(
-            rendered,
-            cwd=stage_cwd(ctx),
-            shell=True,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=stage_timeout(config, name),
+        stdout, stderr = process.communicate(timeout=stage_timeout(config, name))
+        result = subprocess.CompletedProcess(
+            args=rendered, returncode=process.returncode, stdout=stdout, stderr=stderr
         )
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        kill_process_group(process)
+        stdout, stderr = process.communicate()
         result = subprocess.CompletedProcess(
             args=rendered,
             returncode=124,
-            stdout=stdout,
-            stderr=f"{stderr}\nStage timed out after {stage_timeout(config, name)} seconds.",
+            stdout=stdout or "",
+            stderr=f"{stderr or ''}\nStage timed out after {stage_timeout(config, name)} seconds.",
         )
+    except KeyboardInterrupt:
+        kill_process_group(process)
+        raise
     log_file.write_text(
         f"$ {rendered}\n\n## stdout\n{result.stdout}\n\n## stderr\n{result.stderr}\n",
         encoding="utf-8",
@@ -1040,6 +1255,13 @@ def run_stage(
     if check and result.returncode != 0:
         raise RuntimeError(f"Stage failed: {name}. See {log_file}")
     return result
+
+
+def kill_process_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def stage_timeout(config: dict[str, Any], name: str) -> int:
@@ -1067,6 +1289,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
+        "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
         "skill_detector_prompt": shlex.quote(str(ctx.repo / "prompts" / "skill-detector.md")),
         "brainstormer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-brainstormer.md")),
         "planner_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-planner.md")),
@@ -1074,6 +1297,8 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "implementer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-implementer.md")),
         "answerer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-answerer.md")),
         "judge_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-judge.md")),
+        "splitter_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-splitter.md")),
+        "merge_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-merge-fixer.md")),
         "fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-fixer.md")),
         "reviewer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-reviewer.md")),
         "review_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-review-fixer.md")),
@@ -1583,6 +1808,10 @@ def stage_alias(stage: str) -> str:
         "answerer": "implementer",
         "arena": "implementer",
         "judge": "reviewer",
+        "splitter": "planner",
+        "shard": "implementer",
+        "merge": "tester",
+        "merge_fixer": "tester",
         "commit": "done",
         "pr": "done",
     }
