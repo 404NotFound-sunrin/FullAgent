@@ -17,6 +17,8 @@ import argparse
 import datetime as dt
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -535,6 +537,24 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
 .feed .what { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { text-align: center; color: var(--text-3); padding: 32px; border: 1px dashed var(--border); border-radius: 12px; font-size: 14px; }
 [hidden] { display: none !important; }
+.form { display: grid; gap: 8px; }
+.form label { font-size: 13px; color: var(--text-2); font-weight: 600; margin-top: 6px; }
+.form .hint { font-weight: 400; color: var(--text-3); }
+.form input[type="text"], .form input[type="number"], .form select, .form textarea {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); font-size: 14px; padding: 8px 10px; width: 100%; font-family: inherit;
+}
+.form textarea { font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.5; resize: vertical; }
+.form input:focus, .form select:focus, .form textarea:focus { outline: none; border-color: var(--accent); }
+.form-row { display: flex; gap: 16px; align-items: end; flex-wrap: wrap; }
+.form-row > div { flex: 1; min-width: 160px; }
+.form .check { display: flex; align-items: center; gap: 6px; font-weight: 400; padding: 8px 0; }
+.form button.primary {
+  background: var(--accent); color: var(--bg); border: none; border-radius: 8px;
+  font-size: 14px; font-weight: 600; padding: 10px 22px; cursor: pointer;
+}
+.form button.primary:disabled { opacity: 0.5; cursor: default; }
+#f-result { font-size: 13px; color: var(--text-2); }
 .nav { display: flex; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
 .nav button { background: none; border: none; border-radius: 8px; color: var(--text-2); font-size: 14px; padding: 6px 16px; cursor: pointer; }
 .nav button.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
@@ -569,6 +589,7 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
   <nav class="nav">
     <button class="on" data-view="status">현황</button>
     <button data-view="deliverables">산출물</button>
+    <button data-view="launch">새 작업</button>
   </nav>
   <div id="view-status" style="display:grid;gap:28px">
     <section><div class="tiles" id="tiles"></div></section>
@@ -578,6 +599,40 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
   </div>
   <div id="view-deliverables" hidden>
     <section><h2>산출물 — 결과물이 있는 런</h2><div id="deliverables" style="display:grid;gap:12px"></div></section>
+  </div>
+  <div id="view-launch" hidden>
+    <section class="form">
+      <h2>새 작업 — 설계·디자인을 작성해서 에이전트에게 넘기기</h2>
+      <label>태스크 요약 (한 줄, 필수)</label>
+      <input id="f-task" type="text" placeholder="예: 투두리스트에 마감일 기능 추가">
+      <div class="form-row">
+        <div>
+          <label>실행 모드</label>
+          <select id="f-mode">
+            <option value="default">기본 — 단일 파이프라인</option>
+            <option value="fast">빠름 — 브레인스토밍 생략</option>
+            <option value="arena">아레나 — N개 경쟁 후 심사</option>
+            <option value="shards">샤드 — N조각 분할 병렬</option>
+          </select>
+        </div>
+        <div id="f-count-wrap" hidden>
+          <label>개수 (2–5)</label>
+          <input id="f-count" type="number" min="2" max="5" value="3">
+        </div>
+        <div>
+          <label>&nbsp;</label>
+          <label class="check"><input id="f-overnight" type="checkbox"> 오버나이트 모드</label>
+        </div>
+      </div>
+      <label>설계 — brief.md <span class="hint">비워두면 태스크 요약만 전달됩니다. 승인 기준(Acceptance Criteria)과 Non-Goals가 특히 중요합니다.</span></label>
+      <textarea id="f-brief" rows="16" spellcheck="false"></textarea>
+      <label>디자인 — design.md <span class="hint">화면·컴포넌트·비주얼·인터랙션. 필요 없으면 비워두세요.</span></label>
+      <textarea id="f-design" rows="12" spellcheck="false"></textarea>
+      <div class="form-row">
+        <button id="f-submit" class="primary">🚀 런 시작</button>
+        <span id="f-result"></span>
+      </div>
+    </section>
   </div>
 </main>
 <div id="overlay" hidden><div id="panel"></div></div>
@@ -771,12 +826,53 @@ document.getElementById("agents").addEventListener("click", (e) => {
   const el = e.target.closest("[data-agent]");
   if (el) openDetail("agent", el.dataset.agent);
 });
-document.querySelector(".nav").addEventListener("click", (e) => {
+let templatesLoaded = false;
+document.querySelector(".nav").addEventListener("click", async (e) => {
   const button = e.target.closest("[data-view]");
   if (!button) return;
   document.querySelectorAll(".nav button").forEach((b) => b.classList.toggle("on", b === button));
-  document.getElementById("view-status").hidden = button.dataset.view !== "status";
-  document.getElementById("view-deliverables").hidden = button.dataset.view !== "deliverables";
+  for (const name of ["status", "deliverables", "launch"]) {
+    document.getElementById("view-" + name).hidden = button.dataset.view !== name;
+  }
+  if (button.dataset.view === "launch" && !templatesLoaded) {
+    templatesLoaded = true;
+    try {
+      const t = await (await fetch("/api/templates")).json();
+      if (!document.getElementById("f-brief").value) document.getElementById("f-brief").value = t.brief || "";
+      if (!document.getElementById("f-design").value) document.getElementById("f-design").value = t.design || "";
+    } catch (err) { /* 템플릿 없이 진행 */ }
+  }
+});
+
+document.getElementById("f-mode").addEventListener("change", (e) => {
+  document.getElementById("f-count-wrap").hidden = !["arena", "shards"].includes(e.target.value);
+});
+
+document.getElementById("f-submit").addEventListener("click", async () => {
+  const submit = document.getElementById("f-submit");
+  const result = document.getElementById("f-result");
+  const payload = {
+    task: document.getElementById("f-task").value,
+    mode: document.getElementById("f-mode").value,
+    count: document.getElementById("f-count").value,
+    overnight: document.getElementById("f-overnight").checked,
+    brief: document.getElementById("f-brief").value,
+    design: document.getElementById("f-design").value,
+  };
+  if (!payload.task.trim()) { result.textContent = "⚠️ 태스크 요약을 입력하세요."; return; }
+  submit.disabled = true;
+  result.textContent = "시작하는 중…";
+  try {
+    const res = await (await fetch("/api/launch", { method: "POST", body: JSON.stringify(payload) })).json();
+    result.textContent = res.error ? "⚠️ " + res.error : "✅ " + res.message;
+    if (res.ok) {
+      document.getElementById("f-task").value = "";
+      setTimeout(() => document.querySelector('[data-view="status"]').click(), 1500);
+    }
+  } catch (err) {
+    result.textContent = "⚠️ 서버 요청 실패";
+  }
+  submit.disabled = false;
 });
 
 async function refresh() {
@@ -799,6 +895,61 @@ setInterval(refresh, 3000);
 """
 
 
+def repo_root(runs_dir: Path) -> Path | None:
+    repo = runs_dir.resolve().parent
+    return repo if (repo / "fullagent.py").exists() else None
+
+
+def read_templates(runs_dir: Path) -> dict[str, str]:
+    repo = repo_root(runs_dir)
+    templates = {"brief": "", "design": ""}
+    if repo is None:
+        return templates
+    for name in templates:
+        path = repo / "templates" / f"{name}.md"
+        if path.exists():
+            templates[name] = path.read_text(encoding="utf-8", errors="replace")
+    return templates
+
+
+def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    repo = repo_root(runs_dir)
+    if repo is None:
+        return {"error": "데모 모드에서는 런을 시작할 수 없습니다."}
+    task = str(payload.get("task") or "").strip()
+    if not task:
+        return {"error": "태스크 요약을 입력하세요."}
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    inbox = repo / "briefs" / stamp
+    inbox.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, str(repo / "fullagent.py"), task]
+    for name in ("brief", "design"):
+        content = str(payload.get(name) or "").strip()
+        if content:
+            path = inbox / f"{name}.md"
+            path.write_text(content + "\n", encoding="utf-8")
+            command.extend([f"--{name}", str(path)])
+    mode = payload.get("mode", "default")
+    count = max(2, min(5, int(payload.get("count") or 3)))
+    if mode == "arena":
+        command.extend(["--candidates", str(count), "--cleanup-losers"])
+    elif mode == "shards":
+        command.extend(["--shards", str(count)])
+    elif mode == "fast":
+        command.append("--fast")
+    if payload.get("overnight"):
+        command.append("--overnight")
+    log = open(inbox / "launch.log", "wb")
+    subprocess.Popen(
+        command, cwd=repo, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+    )
+    return {
+        "ok": True,
+        "message": f"런 시작됨 ({'기본' if mode == 'default' else mode}). 몇 초 뒤 현황 탭에 나타납니다.",
+        "inbox": str(inbox),
+    }
+
+
 def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
@@ -814,6 +965,9 @@ def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
                 detail = agent_detail(runs_dir, path[len("/api/agent/"):])
                 body = json.dumps(detail, ensure_ascii=False).encode("utf-8")
                 content_type = "application/json; charset=utf-8"
+            elif path == "/api/templates":
+                body = json.dumps(read_templates(runs_dir), ensure_ascii=False).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
             elif path == "/":
                 body = PAGE.encode("utf-8")
                 content_type = "text/html; charset=utf-8"
@@ -823,6 +977,22 @@ def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            if self.path.split("?")[0] != "/api/launch":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = {}
+            body = json.dumps(launch_run(runs_dir, payload), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
