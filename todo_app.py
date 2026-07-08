@@ -6,6 +6,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
 
+PRIORITIES = ("high", "medium", "low")
+_PRIORITY_ORDER = {name: rank for rank, name in enumerate(PRIORITIES)}
+
+
 INDEX_HTML = """<!doctype html>
 <html lang="ko">
 <head>
@@ -42,7 +46,8 @@ INDEX_HTML = """<!doctype html>
       gap: 8px;
       margin-bottom: 20px;
     }
-    input[type="text"] {
+    input[type="text"],
+    select {
       flex: 1;
       min-width: 0;
       padding: 12px 14px;
@@ -50,6 +55,9 @@ INDEX_HTML = """<!doctype html>
       border-radius: 6px;
       font-size: 16px;
       background: #ffffff;
+    }
+    select {
+      flex: 0 0 128px;
     }
     button {
       border: 0;
@@ -89,6 +97,21 @@ INDEX_HTML = """<!doctype html>
       overflow-wrap: anywhere;
       line-height: 1.4;
     }
+    .priority {
+      justify-self: start;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #3730a3;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .todo-main {
+      display: grid;
+      gap: 4px;
+      min-width: 0;
+    }
     li.done .todo-text {
       color: #6b7280;
       text-decoration: line-through;
@@ -110,6 +133,11 @@ INDEX_HTML = """<!doctype html>
     <h1>할 일 목록</h1>
     <form id="todo-form">
       <input id="todo-input" type="text" name="text" placeholder="새 할 일을 입력하세요" autocomplete="off" required>
+      <select id="priority-input" name="priority" aria-label="우선순위">
+        <option value="high">High</option>
+        <option value="medium" selected>Medium</option>
+        <option value="low">Low</option>
+      </select>
       <button type="submit">추가</button>
     </form>
     <div id="error" class="error" role="alert"></div>
@@ -119,6 +147,7 @@ INDEX_HTML = """<!doctype html>
   <script>
     const form = document.querySelector("#todo-form");
     const input = document.querySelector("#todo-input");
+    const priorityInput = document.querySelector("#priority-input");
     const list = document.querySelector("#todo-list");
     const empty = document.querySelector("#empty");
     const errorBox = document.querySelector("#error");
@@ -162,9 +191,18 @@ INDEX_HTML = """<!doctype html>
           }
         });
 
+        const main = document.createElement("span");
+        main.className = "todo-main";
+
         const text = document.createElement("span");
         text.className = "todo-text";
         text.textContent = todo.text;
+
+        const priority = document.createElement("span");
+        priority.className = "priority";
+        priority.textContent = todo.priority || "medium";
+
+        main.append(text, priority);
 
         const deleteButton = document.createElement("button");
         deleteButton.type = "button";
@@ -180,7 +218,7 @@ INDEX_HTML = """<!doctype html>
           }
         });
 
-        item.append(checkbox, text, deleteButton);
+        item.append(checkbox, main, deleteButton);
         list.append(item);
       }
     }
@@ -202,7 +240,7 @@ INDEX_HTML = """<!doctype html>
         await requestJson("/api/todos", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, priority: priorityInput.value }),
         });
         input.value = "";
         input.focus();
@@ -233,6 +271,8 @@ class TodoStore:
 
         if not isinstance(data, list):
             raise ValueError("todo data must be a JSON list")
+        for todo in data:
+            todo.setdefault("priority", "medium")
         return data
 
     def _save(self, todos):
@@ -241,15 +281,22 @@ class TodoStore:
             json.dump(todos, file, ensure_ascii=False, indent=2)
 
     def list(self):
-        return self._load()
+        todos = self._load()
+        return sorted(
+            todos, key=lambda todo: _PRIORITY_ORDER.get(todo.get("priority"), 1)
+        )
 
-    def add(self, text):
+    def add(self, text, priority="medium"):
+        if priority not in _PRIORITY_ORDER:
+            raise ValueError("priority must be high, medium, or low")
+
         todos = self._load()
         next_id = max((todo.get("id", 0) for todo in todos), default=0) + 1
         todo = {
             "id": next_id,
             "text": text,
             "done": False,
+            "priority": priority,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         todos.append(todo)
@@ -320,7 +367,11 @@ def make_handler(store):
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("text must be a non-empty string")
 
-            self._send_json(201, store.add(text.strip()))
+            priority = payload.get("priority", "medium")
+            if not isinstance(priority, str):
+                raise ValueError("priority must be high, medium, or low")
+
+            self._send_json(201, store.add(text.strip(), priority))
 
         def _read_json_body(self):
             length_header = self.headers.get("Content-Length", "0")
