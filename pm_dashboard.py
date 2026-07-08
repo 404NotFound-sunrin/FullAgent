@@ -236,11 +236,27 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
                 stale = (dt.datetime.now() - updated).total_seconds() > STALE_AFTER_SECONDS
             except ValueError:
                 pass
+        diff_bytes = 0
+        files_changed: list[str] = []
+        diff_file = run_dir / "diff.patch"
+        if diff_file.exists():
+            diff_text = diff_file.read_text(encoding="utf-8", errors="replace")
+            diff_bytes = len(diff_text)
+            files_changed = sorted(
+                {
+                    line[6:]
+                    for line in diff_text.splitlines()
+                    if line.startswith("+++ b/")
+                }
+            )
         runs.append(
             {
                 "run_id": state.get("run_id", run_dir.name),
                 "title": state.get("title", run_dir.name),
                 "status": status,
+                "winner": state.get("winner", ""),
+                "diff_bytes": diff_bytes,
+                "files_changed": files_changed,
                 "stale": stale,
                 "current_stage": stage,
                 "branch": state.get("branch", ""),
@@ -518,6 +534,10 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
 .feed .who { color: var(--accent); font-weight: 600; white-space: nowrap; flex: none; }
 .feed .what { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { text-align: center; color: var(--text-3); padding: 32px; border: 1px dashed var(--border); border-radius: 12px; font-size: 14px; }
+[hidden] { display: none !important; }
+.nav { display: flex; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+.nav button { background: none; border: none; border-radius: 8px; color: var(--text-2); font-size: 14px; padding: 6px 16px; cursor: pointer; }
+.nav button.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
 .card, .run { cursor: pointer; }
 .card:hover, .run:hover { border-color: var(--text-3); }
 #overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: flex; justify-content: flex-end; z-index: 10; }
@@ -546,10 +566,19 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
     <h1>FullAgent PM 대시보드</h1>
     <div id="meta">불러오는 중…</div>
   </header>
-  <section><div class="tiles" id="tiles"></div></section>
-  <section><h2>에이전트</h2><div class="grid" id="agents"></div></section>
-  <section><h2>런 현황</h2><div id="runs" style="display:grid;gap:12px"></div></section>
-  <section><h2>최근 활동</h2><div class="feed" id="feed"></div></section>
+  <nav class="nav">
+    <button class="on" data-view="status">현황</button>
+    <button data-view="deliverables">산출물</button>
+  </nav>
+  <div id="view-status" style="display:grid;gap:28px">
+    <section><div class="tiles" id="tiles"></div></section>
+    <section><h2>에이전트</h2><div class="grid" id="agents"></div></section>
+    <section><h2>런 현황</h2><div id="runs" style="display:grid;gap:12px"></div></section>
+    <section><h2>최근 활동</h2><div class="feed" id="feed"></div></section>
+  </div>
+  <div id="view-deliverables" hidden>
+    <section><h2>산출물 — 결과물이 있는 런</h2><div id="deliverables" style="display:grid;gap:12px"></div></section>
+  </div>
 </main>
 <div id="overlay" hidden><div id="panel"></div></div>
 <script>
@@ -628,6 +657,18 @@ function render(data) {
     </div>`;
   }).join("") : '<div class="empty">아직 런이 없습니다. <code>python3 fullagent.py "태스크"</code>로 시작하세요.</div>';
 
+  const fmtBytes = (n) => n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB";
+  const deliverables = data.runs.filter((r) => r.diff_bytes > 0);
+  document.getElementById("deliverables").innerHTML = deliverables.length ? deliverables.map((r) => `
+    <div class="run ${badgeClass(r)}" data-run="${esc(r.run_id)}" data-jump="artifacts">
+      <div class="head">
+        <div><span class="title">${esc(r.title)}</span>
+          <div class="sub">${esc(r.branch)}${r.winner ? " · 🏆 승자: " + esc(r.winner) : ""} · diff ${fmtBytes(r.diff_bytes)} · ${relTime(r.updated_at)}</div></div>
+        <span class="badge ${badgeClass(r)}">${STATUS_LABEL[r.status] || esc(r.status)}</span>
+      </div>
+      ${r.files_changed.length ? `<div class="chips">변경 파일: ${r.files_changed.slice(0, 8).map((f) => `<span>${esc(f)}</span>`).join("")}${r.files_changed.length > 8 ? `<span>+${r.files_changed.length - 8}개</span>` : ""}</div>` : ""}
+    </div>`).join("") : '<div class="empty">아직 diff가 만들어진 런이 없습니다.</div>';
+
   document.getElementById("feed").innerHTML = data.feed.length ? data.feed.map((m) => `
     <div class="item"><time>${relTime(m.created_at)}</time>
       <span class="who">${esc(m.role)}</span>
@@ -702,11 +743,17 @@ function drawPanel() {
     b.onclick = () => { view.pill = Number(b.dataset.pill); drawPanel(); });
 }
 
-async function openDetail(kind, id) {
+async function openDetail(kind, id, opts) {
   try {
     const data = await (await fetch(`/api/${kind}/` + encodeURIComponent(id))).json();
     if (data.error) return;
-    view = { kind, id, data, tab: 0, pill: 0 };
+    let tab = 0, pill = 0;
+    if (opts && opts.jump === "artifacts" && data.artifacts) {
+      tab = 1;
+      const diffIndex = data.artifacts.findIndex((a) => a.name === "diff.patch");
+      pill = diffIndex >= 0 ? diffIndex : 0;
+    }
+    view = { kind, id, data, tab, pill };
     overlay.hidden = false;
     drawPanel();
   } catch (err) { /* 서버 재시작 중이면 무시 */ }
@@ -716,9 +763,20 @@ document.getElementById("runs").addEventListener("click", (e) => {
   const el = e.target.closest("[data-run]");
   if (el) openDetail("run", el.dataset.run);
 });
+document.getElementById("deliverables").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-run]");
+  if (el) openDetail("run", el.dataset.run, { jump: "artifacts" });
+});
 document.getElementById("agents").addEventListener("click", (e) => {
   const el = e.target.closest("[data-agent]");
   if (el) openDetail("agent", el.dataset.agent);
+});
+document.querySelector(".nav").addEventListener("click", (e) => {
+  const button = e.target.closest("[data-view]");
+  if (!button) return;
+  document.querySelectorAll(".nav button").forEach((b) => b.classList.toggle("on", b === button));
+  document.getElementById("view-status").hidden = button.dataset.view !== "status";
+  document.getElementById("view-deliverables").hidden = button.dataset.view !== "deliverables";
 });
 
 async function refresh() {
