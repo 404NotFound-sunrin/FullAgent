@@ -98,6 +98,45 @@ def test_todo_api_add_list_toggle_and_delete_flow(server_url):
     assert todos == []
 
 
+def test_todo_api_add_defaults_priority_to_medium(server_url):
+    status, created = post_json(f"{server_url}/api/todos", {"text": "Default"})
+
+    assert status == 201
+    assert created["priority"] == "medium"
+
+
+def test_todo_api_add_accepts_priority(server_url):
+    status, created = post_json(
+        f"{server_url}/api/todos", {"text": "Important", "priority": "high"}
+    )
+
+    assert status == 201
+    assert created["priority"] == "high"
+
+
+def test_todo_api_rejects_invalid_priority(server_url):
+    body = assert_http_error(
+        400,
+        post_json,
+        f"{server_url}/api/todos",
+        {"text": "Invalid", "priority": "urgent"},
+    )
+
+    assert "error" in json.loads(body)
+
+
+def test_todo_api_lists_todos_sorted_by_priority(server_url):
+    post_json(f"{server_url}/api/todos", {"text": "Medium"})
+    post_json(f"{server_url}/api/todos", {"text": "Low", "priority": "low"})
+    post_json(f"{server_url}/api/todos", {"text": "High", "priority": "high"})
+
+    status, todos = get_json(f"{server_url}/api/todos")
+
+    assert status == 200
+    assert [todo["text"] for todo in todos] == ["High", "Medium", "Low"]
+    assert [todo["priority"] for todo in todos] == ["high", "medium", "low"]
+
+
 @pytest.mark.parametrize(
     "payload",
     [
