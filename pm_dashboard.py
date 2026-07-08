@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import shutil
 import tempfile
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,7 @@ def pipeline_index(stage: str) -> int:
     return PIPELINE.index(stage) if stage in PIPELINE else 0
 
 
-def parse_message(path: Path) -> dict[str, str]:
+def parse_message(path: Path, with_body: bool = False) -> dict[str, str]:
     message = {"stage": "", "role": "", "title": "", "created_at": ""}
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -80,14 +81,131 @@ def parse_message(path: Path) -> dict[str, str]:
         return message
     if not lines or lines[0].strip() != "---":
         return message
-    for line in lines[1:]:
+    body_start = 0
+    for index, line in enumerate(lines[1:], start=1):
         if line.strip() == "---":
+            body_start = index + 1
             break
         key, _, value = line.partition(":")
         key = key.strip()
         if key in message:
             message[key] = value.strip()
+    if with_body:
+        message["body"] = "\n".join(lines[body_start:]).strip()[:20000]
     return message
+
+
+# Artifact files each stage produces, shown in the per-run and per-agent views.
+ARTIFACT_FILES = [
+    ("task.md", "태스크"),
+    ("brainstorm.md", "브레인스톰"),
+    ("plan.md", "계획"),
+    ("test-plan.md", "테스트 플랜"),
+    ("questions.md", "질문"),
+    ("answers.md", "답변"),
+    ("candidates.md", "아레나 후보"),
+    ("judge.md", "심사"),
+    ("diff.patch", "diff"),
+    ("review.md", "리뷰"),
+    ("report.md", "리포트"),
+]
+
+AGENT_ARTIFACTS = {
+    "brainstormer": ["brainstorm.md"],
+    "planner": ["plan.md"],
+    "test_writer": ["test-plan.md"],
+    "implementer": ["diff.patch", "questions.md"],
+    "answerer": ["answers.md"],
+    "reviewer": ["review.md"],
+    "review_fixer": ["diff.patch"],
+    "fixer": ["diff.patch"],
+    "judge": ["judge.md", "candidates.md"],
+    "skill_detector": [],
+    "tester": [],
+}
+
+
+def safe_run_dir(runs_dir: Path, run_id: str) -> Path | None:
+    run_dir = (runs_dir / run_id).resolve()
+    if run_dir.parent != runs_dir.resolve() or not (run_dir / "state.json").exists():
+        return None
+    return run_dir
+
+
+def run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
+    run_dir = safe_run_dir(runs_dir, run_id)
+    if run_dir is None:
+        return {"error": "run not found"}
+    try:
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"error": "unreadable state"}
+    messages = [
+        parse_message(path, with_body=True)
+        for path in sorted(run_dir.glob("messages/*.md"))
+    ]
+    artifacts = []
+    for name, label in ARTIFACT_FILES:
+        path = run_dir / name
+        if path.exists():
+            content = path.read_text(encoding="utf-8", errors="replace")
+            artifacts.append(
+                {"name": name, "label": label, "size": len(content), "content": content[:60000]}
+            )
+    logs = []
+    for path in sorted(run_dir.glob("*.log")):
+        content = path.read_text(encoding="utf-8", errors="replace")
+        logs.append({"name": path.name, "size": len(content), "content": content[-30000:]})
+    return {
+        "run_id": run_id,
+        "title": state.get("title", run_id),
+        "status": state.get("status", "unknown"),
+        "current_stage": state.get("current_stage", ""),
+        "branch": state.get("branch", ""),
+        "worktree": state.get("worktree", ""),
+        "updated_at": state.get("updated_at", ""),
+        "winner": state.get("winner", ""),
+        "messages": messages,
+        "artifacts": artifacts,
+        "logs": logs,
+    }
+
+
+def agent_detail(runs_dir: Path, stage: str) -> dict[str, Any]:
+    agent = next((a for a in AGENTS if a["stage"] == stage), None)
+    if agent is None:
+        return {"error": "unknown agent"}
+    activities = []
+    artifacts = []
+    for state_file in sorted(runs_dir.glob("*/state.json")):
+        run_dir = state_file.parent
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        run_title = state.get("title", run_dir.name)
+        for path in sorted(run_dir.glob("messages/*.md")):
+            message = parse_message(path, with_body=True)
+            if message["stage"] == stage:
+                activities.append(
+                    {**message, "run_id": run_dir.name, "run_title": run_title}
+                )
+        for name in AGENT_ARTIFACTS.get(stage, []):
+            artifact = run_dir / name
+            if artifact.exists():
+                content = artifact.read_text(encoding="utf-8", errors="replace")
+                artifacts.append(
+                    {
+                        "run_id": run_dir.name,
+                        "run_title": run_title,
+                        "name": name,
+                        "size": len(content),
+                        "content": content[:40000],
+                    }
+                )
+    activities.sort(key=lambda item: item["created_at"], reverse=True)
+    artifacts.sort(key=lambda item: item["run_id"], reverse=True)
+    return {**agent, "activities": activities[:50], "artifacts": artifacts[:10]}
 
 
 def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
@@ -394,6 +512,26 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
 .feed .who { color: var(--accent); font-weight: 600; white-space: nowrap; flex: none; }
 .feed .what { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { text-align: center; color: var(--text-3); padding: 32px; border: 1px dashed var(--border); border-radius: 12px; font-size: 14px; }
+.card, .run { cursor: pointer; }
+.card:hover, .run:hover { border-color: var(--text-3); }
+#overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: flex; justify-content: flex-end; z-index: 10; }
+#overlay[hidden] { display: none; }
+#panel { background: var(--bg); width: min(760px, 100%); height: 100%; overflow-y: auto; padding: 24px; box-shadow: -8px 0 24px rgba(0,0,0,0.2); }
+#panel .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 4px; }
+#panel h2 { font-size: 17px; color: var(--text); margin: 0; }
+#panel .sub { font-size: 12px; color: var(--text-3); margin-bottom: 14px; word-break: break-all; }
+#panel .close { background: none; border: 1px solid var(--border); border-radius: 8px; color: var(--text-2); font-size: 13px; padding: 4px 12px; cursor: pointer; flex: none; }
+.tabs { display: flex; gap: 6px; margin: 14px 0; flex-wrap: wrap; }
+.tabs button { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; color: var(--text-2); font-size: 13px; padding: 4px 14px; cursor: pointer; }
+.tabs button.on { background: var(--accent-bg); color: var(--accent); border-color: transparent; font-weight: 600; }
+.pills { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.pills button { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; color: var(--text-2); font-size: 12px; padding: 2px 10px; cursor: pointer; }
+.pills button.on { color: var(--accent); border-color: var(--accent); }
+#panel pre { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-size: 12px; line-height: 1.55; overflow-x: auto; white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow-y: auto; }
+#panel details { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); margin-bottom: 8px; }
+#panel summary { padding: 9px 12px; font-size: 13px; cursor: pointer; color: var(--text-2); }
+#panel summary b { color: var(--text); font-weight: 600; }
+#panel details pre { border: none; border-top: 1px solid var(--border); border-radius: 0 0 10px 10px; margin: 0; max-height: 40vh; }
 </style>
 </head>
 <body>
@@ -407,6 +545,7 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
   <section><h2>런 현황</h2><div id="runs" style="display:grid;gap:12px"></div></section>
   <section><h2>최근 활동</h2><div class="feed" id="feed"></div></section>
 </main>
+<div id="overlay" hidden><div id="panel"></div></div>
 <script>
 const STATUS_LABEL = {
   running: "진행 중", approved: "승인", failed: "실패", tests_failed: "테스트 실패",
@@ -446,7 +585,7 @@ function render(data) {
   ].map((t) => `<div class="tile"><div class="label">${t.label}</div><div class="value">${t.value}</div><div class="sub">${t.sub}</div></div>`).join("");
 
   document.getElementById("agents").innerHTML = data.agents.map((a) => `
-    <div class="card ${a.status}">
+    <div class="card ${a.status}" data-agent="${esc(a.stage)}">
       <div class="top"><span class="name">${esc(a.name)}</span>
         <span class="owner ${a.owner.toLowerCase()}">${esc(a.owner)}</span></div>
       <div class="desc">${esc(a.desc)}</div>
@@ -462,7 +601,7 @@ function render(data) {
     if (r.attempts.review) attempts.push(`리뷰 ${r.attempts.review}회`);
     if (r.attempts.review_fix) attempts.push(`리뷰 반영 ${r.attempts.review_fix}회`);
     return `
-    <div class="run ${badgeClass(r)}">
+    <div class="run ${badgeClass(r)}" data-run="${esc(r.run_id)}">
       <div class="head">
         <div><span class="title">${esc(r.title)}</span>
           <div class="sub">${esc(r.run_id)} · ${esc(r.branch)} · ${relTime(r.updated_at)} 갱신</div></div>
@@ -488,10 +627,100 @@ function render(data) {
     : '<div class="item"><span class="what">활동 기록이 없습니다.</span></div>';
 }
 
+const overlay = document.getElementById("overlay");
+const panel = document.getElementById("panel");
+let view = null;
+
+function closePanel() { overlay.hidden = true; view = null; }
+overlay.addEventListener("click", (e) => { if (e.target === overlay) closePanel(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePanel(); });
+
+function tabsHtml(tabs) {
+  return `<div class="tabs">` + tabs.map((t, i) =>
+    `<button class="${i === view.tab ? "on" : ""}" data-tab="${i}">${t}</button>`).join("") + `</div>`;
+}
+function pillsHtml(items, selected, labelFn) {
+  return `<div class="pills">` + items.map((it, i) =>
+    `<button class="${i === selected ? "on" : ""}" data-pill="${i}">${esc(labelFn(it))}</button>`).join("") + `</div>`;
+}
+function timelineHtml(messages) {
+  if (!messages.length) return '<div class="empty">기록이 없습니다.</div>';
+  return messages.map((m) => `
+    <details><summary><b>${esc(m.role)}</b> · ${esc(m.title)} <span style="color:var(--text-3)">· ${relTime(m.created_at)}${m.run_title ? " · " + esc(m.run_title) : ""}</span></summary>
+    <pre>${esc(m.body || "(내용 없음)")}</pre></details>`).join("");
+}
+
+function drawPanel() {
+  const d = view.data;
+  let bodyHtml = "";
+  if (view.kind === "run") {
+    const tabs = ["타임라인", "산출물", "로그"];
+    if (view.tab === 0) bodyHtml = timelineHtml(d.messages);
+    else if (view.tab === 1) {
+      bodyHtml = d.artifacts.length
+        ? pillsHtml(d.artifacts, view.pill, (a) => a.label) +
+          `<pre>${esc(d.artifacts[view.pill].content || "(비어 있음)")}</pre>`
+        : '<div class="empty">산출물이 아직 없습니다.</div>';
+    } else {
+      bodyHtml = d.logs.length
+        ? pillsHtml(d.logs, view.pill, (l) => l.name) +
+          `<pre>${esc(d.logs[view.pill].content || "(비어 있음)")}</pre>`
+        : '<div class="empty">로그가 아직 없습니다.</div>';
+    }
+    panel.innerHTML = `
+      <div class="head"><h2>${esc(d.title)} <span class="badge ${badgeClass(d)}">${STATUS_LABEL[d.status] || esc(d.status)}</span></h2>
+        <button class="close">닫기 ✕</button></div>
+      <div class="sub">${esc(d.run_id)} · ${esc(d.branch)} · 단계: ${STAGE_LABEL[d.current_stage] || esc(d.current_stage)}${d.winner ? " · 🏆 " + esc(d.winner) : ""}</div>
+      ${tabsHtml(tabs)}${bodyHtml}`;
+  } else {
+    const tabs = ["활동 내역", "산출물"];
+    if (view.tab === 0) bodyHtml = timelineHtml(d.activities);
+    else {
+      bodyHtml = d.artifacts.length
+        ? pillsHtml(d.artifacts, view.pill, (a) => `${a.name} · ${a.run_title}`) +
+          `<pre>${esc(d.artifacts[view.pill].content || "(비어 있음)")}</pre>`
+        : '<div class="empty">이 에이전트의 산출물이 아직 없습니다.</div>';
+    }
+    panel.innerHTML = `
+      <div class="head"><h2>${esc(d.name)} <span class="owner ${d.owner.toLowerCase()}">${esc(d.owner)}</span></h2>
+        <button class="close">닫기 ✕</button></div>
+      <div class="sub">${esc(d.desc)} · 활동 ${d.activities.length}건</div>
+      ${tabsHtml(tabs)}${bodyHtml}`;
+  }
+  panel.querySelector(".close").onclick = closePanel;
+  panel.querySelectorAll("[data-tab]").forEach((b) =>
+    b.onclick = () => { view.tab = Number(b.dataset.tab); view.pill = 0; drawPanel(); });
+  panel.querySelectorAll("[data-pill]").forEach((b) =>
+    b.onclick = () => { view.pill = Number(b.dataset.pill); drawPanel(); });
+}
+
+async function openDetail(kind, id) {
+  try {
+    const data = await (await fetch(`/api/${kind}/` + encodeURIComponent(id))).json();
+    if (data.error) return;
+    view = { kind, id, data, tab: 0, pill: 0 };
+    overlay.hidden = false;
+    drawPanel();
+  } catch (err) { /* 서버 재시작 중이면 무시 */ }
+}
+
+document.getElementById("runs").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-run]");
+  if (el) openDetail("run", el.dataset.run);
+});
+document.getElementById("agents").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-agent]");
+  if (el) openDetail("agent", el.dataset.agent);
+});
+
 async function refresh() {
   try {
     const data = await (await fetch("/api/status")).json();
     render(data);
+    if (view) {
+      const fresh = await (await fetch(`/api/${view.kind}/` + encodeURIComponent(view.id))).json();
+      if (!fresh.error) { view.data = fresh; drawPanel(); }
+    }
   } catch (err) {
     document.getElementById("meta").textContent = "서버 연결 실패 — 재시도 중…";
   }
@@ -507,10 +736,19 @@ setInterval(refresh, 3000);
 def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
-            if self.path.split("?")[0] == "/api/status":
+            path = urllib.parse.unquote(self.path.split("?")[0])
+            if path == "/api/status":
                 body = json.dumps(collect_status(runs_dir), ensure_ascii=False).encode("utf-8")
                 content_type = "application/json; charset=utf-8"
-            elif self.path.split("?")[0] == "/":
+            elif path.startswith("/api/run/"):
+                detail = run_detail(runs_dir, path[len("/api/run/"):])
+                body = json.dumps(detail, ensure_ascii=False).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
+            elif path.startswith("/api/agent/"):
+                detail = agent_detail(runs_dir, path[len("/api/agent/"):])
+                body = json.dumps(detail, ensure_ascii=False).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
+            elif path == "/":
                 body = PAGE.encode("utf-8")
                 content_type = "text/html; charset=utf-8"
             else:
