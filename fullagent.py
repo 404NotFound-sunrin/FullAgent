@@ -34,6 +34,7 @@ DEFAULT_CONFIG = {
     "max_question_rounds": 4,
     "default_timeout_seconds": 1800,
     "stage_timeouts": {},
+    "child_process_timeout_seconds": 14400,
     "approval_pattern": "(?im)^\\s*APPROVED\\s*$",
     "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
     "commands": {
@@ -330,6 +331,8 @@ def parse_args() -> argparse.Namespace:
         and not (args.target_repo or args.new_project)
     ):
         parser.error("product repository required: use --target-repo PATH or --new-project NAME")
+    if args.pr and not args.commit:
+        parser.error("--pr requires --commit: a PR must not be opened without a commit")
     return args
 
 
@@ -421,6 +424,12 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         command = commands.get(stage, "")
         checks.append((f"command {stage}", bool(command), f"set commands.{stage} in fullagent.json"))
 
+    try:
+        validate_config(config, argparse.Namespace(commit=False, pr=False, dry_run=False))
+        checks.append(("config settings", True, ""))
+    except SystemExit as error:
+        checks.append(("config settings", False, str(error)))
+
     for binary in configured_binaries(commands):
         checks.append((f"binary {binary}", shutil.which(binary) is not None, f"{binary} not found in PATH"))
 
@@ -472,6 +481,27 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
         )
     re.compile(config["approval_pattern"])
     re.compile(config["question_pattern"])
+    # Attempt/round counters may legitimately be 0 (no retries allowed); only
+    # timeouts must be strictly positive.
+    nonnegative_int_fields = [
+        "max_fix_attempts", "max_review_attempts", "max_question_rounds",
+    ]
+    bad_fields = []
+    for field in nonnegative_int_fields:
+        value = config.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            bad_fields.append(f"{field}={value!r}")
+    for field in ("default_timeout_seconds", "child_process_timeout_seconds"):
+        value = config.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            bad_fields.append(f"{field}={value!r}")
+    for stage, timeout in config.get("stage_timeouts", {}).items():
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1:
+            bad_fields.append(f"stage_timeouts.{stage}={timeout!r}")
+    if bad_fields:
+        raise SystemExit(
+            "fullagent.json has invalid numeric settings: " + ", ".join(bad_fields)
+        )
 
 
 def required_stages(args: argparse.Namespace) -> list[str]:
@@ -741,6 +771,7 @@ def verify_meaningful_implementation(ctx: RunContext, base: str = "HEAD") -> boo
     ]
     if product_sources:
         update_state(ctx, "running", "implementer", {"implementation_files": product_sources})
+        warn_if_implementation_ignores_architecture(ctx, product_sources)
         return True
     add_message(
         ctx, "implementer", "FullAgent", "Implementation Missing",
@@ -750,8 +781,67 @@ def verify_meaningful_implementation(ctx: RunContext, base: str = "HEAD") -> boo
     return False
 
 
+ARCHITECTURE_PATH_TOKEN = re.compile(r"[\w.\-/]*/[\w.\-/]+\.\w+|`([\w.\-/]+\.\w+)`")
+
+
+def warn_if_implementation_ignores_architecture(
+    ctx: RunContext, product_sources: list[str]
+) -> None:
+    """Flag (non-fatally) when none of the changed files match a path named
+    in architecture.md, so review can catch an implementer that ignored the
+    planned module layout instead of finding out only after merge/shard time."""
+    if not ctx.architecture_file.exists():
+        return
+    architecture_text = ctx.architecture_file.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    tokens = {
+        match.group(1) or match.group(0)
+        for match in ARCHITECTURE_PATH_TOKEN.finditer(architecture_text)
+    }
+    tokens = {token.strip("`") for token in tokens if token}
+    if not tokens:
+        return
+    changed = {name.lower() for name in product_sources}
+    overlaps = any(
+        token.lower() in changed_name or changed_name in token.lower()
+        for token in tokens
+        for changed_name in changed
+    )
+    if not overlaps:
+        add_message(
+            ctx, "implementer", "FullAgent", "Architecture Drift",
+            "None of the changed files match a path named in architecture.md. "
+            "The implementer may have ignored the planned module layout.\n\n"
+            "Changed files:\n" + "\n".join(f"- {name}" for name in product_sources),
+        )
+
+
+CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
+
+
+def find_conflict_marker_file(worktree: Path) -> Path | None:
+    """Return the first tracked file still containing a raw merge-conflict marker."""
+    for path in worktree.rglob("*"):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if CONFLICT_MARKER_PATTERN.search(text):
+            return path
+    return None
+
+
 def verify_integration_complete(ctx: RunContext) -> bool:
-    conflict = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
+    conflict_file = find_conflict_marker_file(ctx.worktree)
+    if conflict_file is not None:
+        add_message(
+            ctx, "integrator", "FullAgent", "Integration Incomplete",
+            f"Unresolved integration seam: `{conflict_file.relative_to(ctx.worktree)}`",
+        )
+        return False
     for path in ctx.worktree.rglob("*"):
         if not path.is_file() or ".git" in path.parts:
             continue
@@ -759,7 +849,7 @@ def verify_integration_complete(ctx: RunContext) -> bool:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if conflict.search(text) or "TODO(integration)" in text:
+        if "TODO(integration)" in text:
             add_message(
                 ctx, "integrator", "FullAgent", "Integration Incomplete",
                 f"Unresolved integration seam: `{path.relative_to(ctx.worktree)}`",
@@ -938,17 +1028,24 @@ def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
         raise RuntimeError(
             f"reviewer command failed with exit code {result.returncode}"
         )
-    text = ""
-    if ctx.review_file.exists():
-        text += ctx.review_file.read_text(encoding="utf-8", errors="replace")
-    text += "\n" + result.stdout + "\n" + result.stderr
-    approved = result.returncode == 0 and re.search(config["approval_pattern"], text) is not None
+    review_text = (
+        ctx.review_file.read_text(encoding="utf-8", errors="replace")
+        if ctx.review_file.exists() else ""
+    )
+    full_text = review_text + "\n" + result.stdout + "\n" + result.stderr
+    # Only the reviewer's own review.md can grant approval. stdout/stderr may
+    # echo the prompt instructions or quote a rejected example that itself
+    # contains a standalone approval token, so they must never approve a run.
+    approved = (
+        result.returncode == 0
+        and re.search(config["approval_pattern"], review_text) is not None
+    )
     add_message(
         ctx,
         "reviewer",
         role_name(config, "reviewer"),
         "Review Approved" if approved else "Review Needs Work",
-        text.strip() or "Reviewer produced no output.",
+        full_text.strip() or "Reviewer produced no output.",
     )
     return approved
 
@@ -1201,14 +1298,17 @@ def run_arena(
             command.extend(["--design", args.design])
         log = open(ctx.run_dir / f"candidate-{index + 1}.log", "wb")
         children.append(
-            (cid, subprocess.Popen(command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, subprocess.Popen(
+                command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            ), log)
         )
         # Stagger launches so concurrent `git worktree add` calls don't race.
         time.sleep(2)
 
     candidates = []
     for index, (cid, proc, log) in enumerate(children, start=1):
-        proc.wait()
+        finished = wait_child_orchestrator(proc, config)
         log.close()
         child_state: dict[str, Any] = {}
         state_file = control_repo / "runs" / cid / "state.json"
@@ -1220,7 +1320,7 @@ def run_arena(
             {
                 "run_id": cid,
                 "index": index,
-                "status": child_state.get("status", "failed"),
+                "status": child_state.get("status", "failed") if finished else "timed_out",
                 "fix_attempts": child_state.get("fix_attempt", 0),
                 "review_attempts": child_state.get("review_attempt", 0),
                 "question_rounds": child_state.get("question_round", 0),
@@ -1228,6 +1328,12 @@ def run_arena(
                 "diff": diff_text,
             }
         )
+        if not finished:
+            add_message(
+                ctx, "arena", "FullAgent Arena", f"Candidate Timed Out: {cid}",
+                f"Killed after exceeding child_process_timeout_seconds "
+                f"({config.get('child_process_timeout_seconds')}s).",
+            )
         add_message(
             ctx,
             "arena",
@@ -1257,17 +1363,20 @@ def run_arena(
         )
     candidates_file.write_text("\n".join(sections), encoding="utf-8")
 
+    judge_file_text = ""
     judge_text = ""
     if config["commands"].get("judge"):
         update_state(ctx, "running", "judge")
         result = run_stage("judge", ctx, config, required=False, check=False)
         judge_file = ctx.run_dir / "judge.md"
         if judge_file.exists():
-            judge_text = judge_file.read_text(encoding="utf-8", errors="replace")
-        judge_text += "\n" + result.stdout
+            judge_file_text = judge_file.read_text(encoding="utf-8", errors="replace")
+        judge_text = judge_file_text + "\n" + result.stdout
 
     winner = None
-    match = re.search(r"WINNER:\s*(\S+)", judge_text)
+    # Only judge.md itself can name a winner: raw stdout may echo the prompt
+    # template or quote a losing candidate's own "WINNER: x" text.
+    match = re.search(r"WINNER:\s*(\S+)", judge_file_text)
     if match:
         winner = next((c for c in candidates if c["run_id"] == match.group(1).strip("`")), None)
     if winner is None:
@@ -1419,13 +1528,16 @@ def run_shards(
         ]
         log = open(ctx.run_dir / f"shard-{index}.log", "wb")
         children.append(
-            (cid, shard, subprocess.Popen(command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, shard, subprocess.Popen(
+                command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            ), log)
         )
         time.sleep(2)
 
     results = []
     for index, (cid, shard, proc, log) in enumerate(children, start=1):
-        proc.wait()
+        finished = wait_child_orchestrator(proc, config)
         log.close()
         state_file = control_repo / "runs" / cid / "state.json"
         status = "failed"
@@ -1434,6 +1546,13 @@ def run_shards(
             child_state = json.loads(state_file.read_text(encoding="utf-8"))
             status = child_state.get("status", "failed")
             worktree = child_state.get("worktree", "")
+        if not finished:
+            status = "timed_out"
+            add_message(
+                ctx, "shard", "FullAgent Shards", f"Shard Timed Out: {shard['title']}",
+                f"`{cid}` killed after exceeding child_process_timeout_seconds "
+                f"({config.get('child_process_timeout_seconds')}s).",
+            )
         results.append({"run_id": cid, "title": shard["title"], "status": status, "worktree": worktree})
         add_message(ctx, "shard", "FullAgent Shards", f"Shard Finished: {shard['title']}",
                     f"`{cid}` → `{status}`")
@@ -1494,6 +1613,19 @@ def run_shards(
                     required=True,
                     check=False,
                 )
+                # git diff --check only flags whitespace errors, not leftover
+                # <<<<<<< conflict markers, so scan file contents directly
+                # before trusting the merge fixer's output enough to commit it.
+                leftover = find_conflict_marker_file(integration)
+                if leftover is not None:
+                    add_message(
+                        ctx, "merge_fixer", role_name(config, "merge_fixer"),
+                        "Unresolved Conflict Markers",
+                        f"`{leftover.relative_to(integration)}` still contains "
+                        "raw merge-conflict markers after merge_fixer ran.",
+                    )
+                    report_shards(ctx, repo, results, None, "merge_failed", base_sha)
+                    return 1
                 conflict = subprocess.run(
                     ["git", "diff", "--check"], cwd=integration,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1650,6 +1782,23 @@ def kill_process_group(process: subprocess.Popen) -> None:
         os.killpg(os.getpgid(process.pid), signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def wait_child_orchestrator(process: subprocess.Popen, config: dict[str, Any]) -> bool:
+    """Wait for an arena/shard child orchestrator process. A child runs its own
+    full stage pipeline (each stage already has its own timeout), but a hang in
+    the child's own Python code (stuck git call, deadlocked worktree lock) isn't
+    covered by any per-stage timeout. Enforce a hard ceiling here so one stuck
+    child can't block the whole arena/shard run forever. Returns False on
+    timeout."""
+    timeout = int(config.get("child_process_timeout_seconds", 14400))
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        kill_process_group(process)
+        process.wait()
+        return False
 
 
 def stage_timeout(config: dict[str, Any], name: str) -> int:

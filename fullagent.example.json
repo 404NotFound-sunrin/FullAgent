@@ -21,6 +21,7 @@
     "merge_fixer": 1800,
     "integrator": 1800
   },
+  "child_process_timeout_seconds": 14400,
   "approach_hints": [
     "단순함과 가독성을 최우선으로 하라. 최소한의 코드로 요구사항을 정확히 채워라.",
     "견고함을 최우선으로 하라. 엣지 케이스, 입력 검증, 실패 시나리오를 방어적으로 처리하라.",
