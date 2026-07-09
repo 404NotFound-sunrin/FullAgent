@@ -1,5 +1,6 @@
 {
-  "worktree_dir": "../FullAgent-worktrees",
+  "projects_dir": "../projects",
+  "worktree_dir": "../worktrees",
   "max_fix_attempts": 3,
   "max_review_attempts": 2,
   "max_question_rounds": 2,

@@ -2,8 +2,9 @@
 """
 FullAgent workflow orchestrator.
 
-User input -> task.md -> git worktree -> planner -> implementer -> tests
--> fixer loop -> diff -> reviewer -> report -> optional commit/PR.
+User input -> control-plane task.md -> product-repo git worktree -> planner
+-> implementer -> tests -> fixer loop -> diff -> reviewer -> report
+-> optional product commit/PR.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ from typing import Any
 
 
 DEFAULT_CONFIG = {
-    "worktree_dir": "../FullAgent-worktrees",
+    "projects_dir": "../projects",
+    "worktree_dir": "../worktrees",
     "max_fix_attempts": 3,
     "max_review_attempts": 2,
     "max_question_rounds": 2,
@@ -94,6 +96,7 @@ PLACEHOLDER_TASK_PATTERNS = [
 
 @dataclass(frozen=True)
 class RunContext:
+    control_repo: Path
     repo: Path
     run_id: str
     run_dir: Path
@@ -115,21 +118,24 @@ class RunContext:
 
 def main() -> int:
     args = parse_args()
-    repo = Path.cwd().resolve()
+    control_repo = Path.cwd().resolve()
 
     if args.init:
-        return init_project(repo, force=args.force)
+        return init_project(control_repo, force=args.force)
     if args.list_runs:
-        return list_runs(repo)
+        return list_runs(control_repo)
 
-    config = load_config(repo / "fullagent.json")
+    config = load_config(control_repo / "fullagent.json")
 
     if args.doctor:
-        return doctor(repo, config)
+        return doctor(control_repo, config)
 
+    ensure_git_repo(control_repo)
+    ensure_head_exists(control_repo)
+    validate_config(config, args)
+    repo = resolve_target_repo(control_repo, config, args)
     ensure_git_repo(repo)
     ensure_head_exists(repo)
-    validate_config(config, args)
 
     task = compose_task(args)
     title = args.title or summarize_title(task)
@@ -141,16 +147,16 @@ def main() -> int:
             raise SystemExit("--candidates needs at least 2")
         if args.dry_run:
             raise SystemExit("--candidates cannot be combined with --dry-run")
-        return run_arena(repo, config, args, task, title)
+        return run_arena(control_repo, repo, config, args, task, title)
     if args.shards:
         if args.shards < 2:
             raise SystemExit("--shards needs at least 2")
         if args.dry_run:
             raise SystemExit("--shards cannot be combined with --dry-run")
-        return run_shards(repo, config, args, task, title)
+        return run_shards(control_repo, repo, config, args, task, title)
 
     run_id = args.run_id or make_run_id(title)
-    ctx = build_run_context(repo, config, run_id, title)
+    ctx = build_run_context(control_repo, repo, config, run_id, title)
 
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
@@ -249,6 +255,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--brief", help="Path to a hackathon brief or PRD Markdown file.")
     parser.add_argument("--design", help="Path to a design notes file.")
     parser.add_argument("--title", help="Short title used for run and branch names.")
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument(
+        "--target-repo",
+        help="Existing product Git repository to modify. It must not be the FullAgent repository.",
+    )
+    target_group.add_argument(
+        "--new-project",
+        help="Create or reuse an independent product repository under projects_dir.",
+    )
     parser.add_argument(
         "--overnight",
         action="store_true",
@@ -288,6 +303,11 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not (args.init or args.doctor or args.list_runs) and not args.task:
         parser.error("task is required unless --init, --doctor, or --list-runs is used")
+    if (
+        not (args.init or args.doctor or args.list_runs)
+        and not (args.target_repo or args.new_project)
+    ):
+        parser.error("product repository required: use --target-repo PATH or --new-project NAME")
     return args
 
 
@@ -460,6 +480,74 @@ def load_config(path: Path) -> dict[str, Any]:
         user_config = json.loads(path.read_text(encoding="utf-8"))
         deep_merge(config, user_config)
     return config
+
+
+def resolve_target_repo(
+    control_repo: Path,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+) -> Path:
+    if args.new_project:
+        project_name = re.sub(r"[^A-Za-z0-9._-]+", "-", args.new_project).strip(".-")
+        if not project_name:
+            raise SystemExit("--new-project needs a usable project name")
+        projects_root = (control_repo / config.get("projects_dir", "../projects")).resolve()
+        target = projects_root / project_name
+        initialize_target_repo(target)
+    else:
+        target = Path(args.target_repo).expanduser().resolve()
+        if not target.exists():
+            raise SystemExit(
+                f"Target repository does not exist: {target}. "
+                "Use --new-project NAME to create a product repository."
+            )
+
+    target_root = git_toplevel(target)
+    control_root = git_toplevel(control_repo)
+    if target_root == control_root:
+        raise SystemExit(
+            "The product repository cannot be the FullAgent repository. "
+            "Use --target-repo for a separate repo or --new-project NAME."
+        )
+    return target_root
+
+
+def initialize_target_repo(target: Path) -> None:
+    if target.exists() and any(target.iterdir()):
+        if not (target / ".git").exists():
+            raise SystemExit(f"Project directory exists but is not a Git repository: {target}")
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=target, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=FullAgent",
+            "-c",
+            "user.email=fullagent@local",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initialize product repository",
+        ],
+        cwd=target,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def git_toplevel(path: Path) -> Path:
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=path,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"Not a Git repository: {path}")
+    return Path(result.stdout.strip()).resolve()
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
@@ -703,6 +791,8 @@ def finish(
         "",
         f"- Status: `{status}`",
         f"- Run ID: `{ctx.run_id}`",
+        f"- Control repository: `{ctx.control_repo}`",
+        f"- Product repository: `{ctx.repo}`",
         f"- Branch: `{ctx.branch}`",
         f"- Worktree: `{ctx.worktree}`",
         f"- Task: `{ctx.task_file}`",
@@ -730,7 +820,7 @@ def finish(
     ctx.report_file.write_text("\n".join(report), encoding="utf-8")
     update_state(ctx, status, "done")
     write_dashboard(ctx)
-    write_runs_index(ctx.repo)
+    write_runs_index(ctx.control_repo)
     print(ctx.report_file)
     return 0 if status == "approved" else 1
 
@@ -780,7 +870,7 @@ def finish_needs_input(
     ctx.report_file.write_text("\n".join(report), encoding="utf-8")
     update_state(ctx, "needs_input", "task")
     write_dashboard(ctx)
-    write_runs_index(ctx.repo)
+    write_runs_index(ctx.control_repo)
     print(ctx.report_file)
     return 0
 
@@ -794,10 +884,17 @@ ARENA_STATUS_RANK = {
 }
 
 
-def build_run_context(repo: Path, config: dict[str, Any], run_id: str, title: str) -> RunContext:
-    run_dir = repo / "runs" / run_id
-    worktree_root = (repo / config["worktree_dir"]).resolve()
+def build_run_context(
+    control_repo: Path,
+    repo: Path,
+    config: dict[str, Any],
+    run_id: str,
+    title: str,
+) -> RunContext:
+    run_dir = control_repo / "runs" / run_id
+    worktree_root = (control_repo / config["worktree_dir"]).resolve() / repo.name
     return RunContext(
+        control_repo=control_repo,
         repo=repo,
         run_id=run_id,
         run_dir=run_dir,
@@ -819,6 +916,7 @@ def build_run_context(repo: Path, config: dict[str, Any], run_id: str, title: st
 
 
 def run_arena(
+    control_repo: Path,
     repo: Path,
     config: dict[str, Any],
     args: argparse.Namespace,
@@ -828,7 +926,7 @@ def run_arena(
     """Run N candidate implementations in parallel worktrees, then judge the best diff."""
     count = args.candidates
     arena_id = make_run_id(f"arena-{title}")
-    ctx = build_run_context(repo, config, arena_id, f"아레나: {title}")
+    ctx = build_run_context(control_repo, repo, config, arena_id, f"아레나: {title}")
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
     ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -854,6 +952,8 @@ def run_arena(
             sys.executable,
             str(Path(__file__).resolve()),
             args.task,
+            "--target-repo",
+            str(repo),
             "--run-id",
             cid,
             "--title",
@@ -869,7 +969,7 @@ def run_arena(
             command.extend(["--design", args.design])
         log = open(ctx.run_dir / f"candidate-{index + 1}.log", "wb")
         children.append(
-            (cid, subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, subprocess.Popen(command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
         )
         # Stagger launches so concurrent `git worktree add` calls don't race.
         time.sleep(2)
@@ -879,10 +979,10 @@ def run_arena(
         proc.wait()
         log.close()
         child_state: dict[str, Any] = {}
-        state_file = repo / "runs" / cid / "state.json"
+        state_file = control_repo / "runs" / cid / "state.json"
         if state_file.exists():
             child_state = json.loads(state_file.read_text(encoding="utf-8"))
-        diff_file = repo / "runs" / cid / "diff.patch"
+        diff_file = control_repo / "runs" / cid / "diff.patch"
         diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ""
         candidates.append(
             {
@@ -1001,7 +1101,7 @@ def run_arena(
     ctx.report_file.write_text("\n".join(report), encoding="utf-8")
     update_state(ctx, final_status, "done", {"winner": winner["run_id"]})
     write_dashboard(ctx)
-    write_runs_index(repo)
+    write_runs_index(control_repo)
     print(ctx.report_file)
     return 0 if final_status == "approved" else 1
 
@@ -1016,6 +1116,7 @@ def parse_shards(text: str) -> list[dict[str, str]]:
 
 
 def run_shards(
+    control_repo: Path,
     repo: Path,
     config: dict[str, Any],
     args: argparse.Namespace,
@@ -1029,7 +1130,7 @@ def run_shards(
         ["git", "rev-parse", "HEAD"], cwd=repo, text=True, stdout=subprocess.PIPE
     ).stdout.strip()
     shard_run_id = make_run_id(f"shards-{title}")
-    ctx = build_run_context(repo, config, shard_run_id, f"샤드: {title}")
+    ctx = build_run_context(control_repo, repo, config, shard_run_id, f"샤드: {title}")
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
     ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -1050,7 +1151,7 @@ def run_shards(
                     "Splitter produced no `## Shard N: ...` sections.")
         update_state(ctx, "failed", "done")
         write_dashboard(ctx)
-        write_runs_index(repo)
+        write_runs_index(control_repo)
         return 1
     add_message(
         ctx, "splitter", role_name(config, "splitter"), f"Split into {len(shards)} shards",
@@ -1068,13 +1169,14 @@ def run_shards(
             sys.executable,
             str(Path(__file__).resolve()),
             shard_task,
+            "--target-repo", str(repo),
             "--run-id", cid,
             "--title", f"{title}-샤드{index}-{shard['title'][:20]}",
             "--fast",
         ]
         log = open(ctx.run_dir / f"shard-{index}.log", "wb")
         children.append(
-            (cid, shard, subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, shard, subprocess.Popen(command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
         )
         time.sleep(2)
 
@@ -1082,7 +1184,7 @@ def run_shards(
     for index, (cid, shard, proc, log) in enumerate(children, start=1):
         proc.wait()
         log.close()
-        state_file = repo / "runs" / cid / "state.json"
+        state_file = control_repo / "runs" / cid / "state.json"
         status = "failed"
         worktree = ""
         if state_file.exists():
@@ -1194,6 +1296,8 @@ def report_shards(
         "",
         f"- Status: `{status}`",
         f"- Base commit: `{base_sha[:12]}`",
+        f"- Control repository: `{ctx.control_repo}`",
+        f"- Product repository: `{ctx.repo}`",
         f"- Integrated branch: `{integrated_branch or '(merge not reached)'}`",
         f"- Integrated worktree: `{ctx.worktree}`",
         "",
@@ -1207,7 +1311,7 @@ def report_shards(
     ctx.report_file.write_text("\n".join(report), encoding="utf-8")
     update_state(ctx, status, "done", {"integrated_branch": integrated_branch or ""})
     write_dashboard(ctx)
-    write_runs_index(repo)
+    write_runs_index(ctx.control_repo)
     print(ctx.report_file)
 
 
@@ -1303,6 +1407,7 @@ def stage_cwd(ctx: RunContext) -> Path:
 def template_values(ctx: RunContext) -> dict[str, str]:
     return {
         "repo": shlex.quote(str(ctx.repo)),
+        "control_repo": shlex.quote(str(ctx.control_repo)),
         "worktree": shlex.quote(str(ctx.worktree)),
         "run_dir": shlex.quote(str(ctx.run_dir)),
         "task_file": shlex.quote(str(ctx.task_file)),
@@ -1317,19 +1422,19 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
         "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
-        "skill_detector_prompt": shlex.quote(str(ctx.repo / "prompts" / "skill-detector.md")),
-        "brainstormer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-brainstormer.md")),
-        "planner_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-planner.md")),
-        "test_writer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-test-writer.md")),
-        "implementer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-implementer.md")),
-        "answerer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-answerer.md")),
-        "judge_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-judge.md")),
-        "splitter_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-splitter.md")),
-        "merge_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-merge-fixer.md")),
-        "integrator_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-integrator.md")),
-        "fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-fixer.md")),
-        "reviewer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-reviewer.md")),
-        "review_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-review-fixer.md")),
+        "skill_detector_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "skill-detector.md")),
+        "brainstormer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-brainstormer.md")),
+        "planner_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-planner.md")),
+        "test_writer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-test-writer.md")),
+        "implementer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-implementer.md")),
+        "answerer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-answerer.md")),
+        "judge_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-judge.md")),
+        "splitter_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-splitter.md")),
+        "merge_fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-merge-fixer.md")),
+        "integrator_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-integrator.md")),
+        "fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-fixer.md")),
+        "reviewer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-reviewer.md")),
+        "review_fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-review-fixer.md")),
         "title": ctx.title,
         "quoted_title": shlex.quote(ctx.title),
         "run_id": ctx.run_id,
@@ -1425,7 +1530,9 @@ def update_state(
         "status": status,
         "current_stage": stage,
         "branch": ctx.branch,
+        "control_repo": str(ctx.control_repo),
         "repo": str(ctx.repo),
+        "target_repo": str(ctx.repo),
         "worktree": str(ctx.worktree),
         "task_file": str(ctx.task_file),
         "brainstorm_file": str(ctx.brainstorm_file),

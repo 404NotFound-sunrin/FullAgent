@@ -619,6 +619,8 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
   <div id="view-launch" hidden>
     <section class="form">
       <h2>새 작업 — 설계·디자인을 작성해서 에이전트에게 넘기기</h2>
+      <label>제품 프로젝트 이름 (필수)</label>
+      <input id="f-project" type="text" placeholder="예: fastapi-blog">
       <label>태스크 요약 (한 줄, 필수)</label>
       <input id="f-task" type="text" placeholder="예: 투두리스트에 마감일 기능 추가">
       <div class="form-row">
@@ -869,6 +871,7 @@ document.getElementById("f-submit").addEventListener("click", async () => {
   const submit = document.getElementById("f-submit");
   const result = document.getElementById("f-result");
   const payload = {
+    project: document.getElementById("f-project").value,
     task: document.getElementById("f-task").value,
     mode: document.getElementById("f-mode").value,
     count: document.getElementById("f-count").value,
@@ -876,6 +879,7 @@ document.getElementById("f-submit").addEventListener("click", async () => {
     brief: document.getElementById("f-brief").value,
     design: document.getElementById("f-design").value,
   };
+  if (!payload.project.trim()) { result.textContent = "⚠️ 제품 프로젝트 이름을 입력하세요."; return; }
   if (!payload.task.trim()) { result.textContent = "⚠️ 태스크 요약을 입력하세요."; return; }
   submit.disabled = true;
   result.textContent = "시작하는 중…";
@@ -883,6 +887,7 @@ document.getElementById("f-submit").addEventListener("click", async () => {
     const res = await (await fetch("/api/launch", { method: "POST", body: JSON.stringify(payload) })).json();
     result.textContent = res.error ? "⚠️ " + res.error : "✅ " + res.message;
     if (res.ok) {
+      document.getElementById("f-project").value = "";
       document.getElementById("f-task").value = "";
       setTimeout(() => document.querySelector('[data-view="status"]').click(), 1500);
     }
@@ -934,12 +939,21 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if repo is None:
         return {"error": "데모 모드에서는 런을 시작할 수 없습니다."}
     task = str(payload.get("task") or "").strip()
+    project = str(payload.get("project") or "").strip()
+    if not project:
+        return {"error": "제품 프로젝트 이름을 입력하세요."}
     if not task:
         return {"error": "태스크 요약을 입력하세요."}
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     inbox = repo / "briefs" / stamp
     inbox.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, str(repo / "fullagent.py"), task]
+    command = [
+        sys.executable,
+        str(repo / "fullagent.py"),
+        task,
+        "--new-project",
+        project,
+    ]
     for name in ("brief", "design"):
         content = str(payload.get(name) or "").strip()
         if content:

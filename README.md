@@ -1,6 +1,8 @@
 # FullAgent
 
-FullAgent is a local Claude + Codex collaboration orchestrator for this loop:
+FullAgent is a local Claude + Codex collaboration orchestrator. The FullAgent
+repository is only the control plane; generated products always live in a
+separate Git repository.
 
 0. Start and detect useful skill tags
 1. Brainstorm the real objective
@@ -27,7 +29,7 @@ run directory and git worktree:
 
 ## Setup
 
-Create the first commit before running the workflow, because `git worktree` needs an existing `HEAD`.
+Create the first FullAgent commit before running the workflow.
 
 ```bash
 cp fullagent.example.json fullagent.json
@@ -47,7 +49,7 @@ python3 fullagent.py --doctor
 ## Run
 
 ```bash
-python3 fullagent.py "Add the requested feature and keep the implementation small"
+python3 fullagent.py "Build the requested product" --new-project my-product
 ```
 
 Hackathon overnight mode:
@@ -56,6 +58,7 @@ Hackathon overnight mode:
 cp templates/brief.md brief.md
 cp templates/design.md design.md
 python3 fullagent.py "Build the MVP from our plan" \
+  --new-project hackathon-mvp \
   --brief ./brief.md \
   --design ./design.md \
   --overnight
@@ -64,7 +67,8 @@ python3 fullagent.py "Build the MVP from our plan" \
 Create artifacts and a worktree without running agents:
 
 ```bash
-python3 fullagent.py "Build the MVP from our plan" --brief ./brief.md --design ./design.md --dry-run
+python3 fullagent.py "Build the MVP from our plan" --new-project hackathon-mvp \
+  --brief ./brief.md --design ./design.md --dry-run
 ```
 
 List recent runs:
@@ -76,7 +80,21 @@ python3 fullagent.py --list-runs
 With optional commit and PR creation:
 
 ```bash
-python3 fullagent.py "Add the requested feature" --commit --pr
+python3 fullagent.py "Add the requested feature" \
+  --target-repo ../projects/existing-product --commit --pr
+```
+
+`--new-project NAME` creates or reuses `projects_dir/NAME` as an independent
+Git repository. `--target-repo PATH` targets an existing product repository.
+FullAgent rejects its own repository as a target. Product branches, commits,
+worktrees, and PRs belong exclusively to the target repository; orchestration
+logs remain under FullAgent's `runs/`.
+
+```text
+vibecodingArchitecture/
+├── FullAgent/              # orchestrator source and run reports
+├── projects/my-product/    # independent product Git repository
+└── worktrees/my-product/   # temporary product worktrees
 ```
 
 Each run writes artifacts under `runs/<run-id>/`:
@@ -150,7 +168,7 @@ report instead of spinning forever.
 ## Arena Mode (parallel candidates)
 
 ```bash
-python3 fullagent.py "Build the feature" --candidates 3
+python3 fullagent.py "Build the feature" --new-project arena-demo --candidates 3
 ```
 
 Arena mode runs the same task as N parallel candidate implementations, each in
@@ -170,7 +188,7 @@ Costs scale with N: three candidates means roughly three times the API usage.
 ## Shard Mode (divide and conquer)
 
 ```bash
-python3 fullagent.py "Build the feature set" --shards 3
+python3 fullagent.py "Build the feature set" --new-project shard-demo --shards 3
 ```
 
 Shard mode is the complement of arena mode: instead of N competing versions of
