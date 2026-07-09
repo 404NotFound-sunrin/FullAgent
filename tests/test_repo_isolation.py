@@ -96,3 +96,28 @@ def test_modularity_prompts_block_single_file_nontrivial_apps() -> None:
     assert "do not collapse routes, business logic" in implementer
     assert "reject an implementation that puts the" in reviewer
     assert "entrypoint/composition file separate" in architect
+
+
+def test_agent_conversation_ledger_accumulates_rounds(tmp_path: Path) -> None:
+    conversation = tmp_path / "conversation.md"
+
+    fullagent.append_conversation(
+        conversation, "Codex Implementer", 1, "Questions", "- Which contract?"
+    )
+    fullagent.append_conversation(
+        conversation, "Claude Answerer", 1, "Answers", "A: Use the domain contract."
+    )
+
+    text = conversation.read_text()
+    assert text.startswith("# Agent Conversation")
+    assert "Codex Implementer" in text
+    assert "Claude Answerer" in text
+    assert text.index("Questions") < text.index("Answers")
+
+
+def test_answerer_is_a_required_pipeline_stage() -> None:
+    stages = fullagent.required_stages(
+        argparse.Namespace(commit=False, pr=False)
+    )
+
+    assert "answerer" in stages

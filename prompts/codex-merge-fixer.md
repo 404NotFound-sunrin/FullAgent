@@ -16,3 +16,7 @@ worktree. Resolve them so both shards' features work together.
 - Update tests if the integration changes behavior covered by either side.
 - Do not commit; the orchestrator commits after checking your resolution.
 - Leave the worktree ready for the configured test command.
+
+If both sides encode incompatible product decisions and preserving both is not
+well-defined, print `QUESTION: <specific merge decision>` and stop before
+guessing. Continue after Claude's answer is supplied.

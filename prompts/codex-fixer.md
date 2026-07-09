@@ -13,3 +13,10 @@ Use the failed test logs in the run directory to fix the current worktree.
 - Keep the change minimal.
 - Do not commit.
 - Leave the worktree ready for the configured test command.
+
+# Team Communication
+
+If the failure exposes an unclear requirement, module contract, data shape, or
+unsafe choice that cannot be resolved from the task, architecture, tests, and
+conversation, print `QUESTION: <specific question>` and stop before guessing.
+After Claude's answer is supplied, continue from that decision.

@@ -31,7 +31,7 @@ DEFAULT_CONFIG = {
     "worktree_dir": "../worktrees",
     "max_fix_attempts": 3,
     "max_review_attempts": 2,
-    "max_question_rounds": 2,
+    "max_question_rounds": 4,
     "default_timeout_seconds": 1800,
     "stage_timeouts": {},
     "approval_pattern": "(?i)\\b(APPROVED|승인)\\b",
@@ -464,6 +464,7 @@ def required_stages(args: argparse.Namespace) -> list[str]:
     stages = [
         "planner",
         "architect",
+        "answerer",
         "implementer",
         "tester",
         "fixer",
@@ -652,18 +653,26 @@ def run_stage_with_answers(
     config: dict[str, Any],
     *,
     required: bool,
+    check: bool = True,
+    extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a stage; if it raises QUESTION: lines, route them to the answerer and retry."""
-    max_rounds = int(config.get("max_question_rounds", 2))
-    result = run_stage(name, ctx, config, required=required)
-    if not config["commands"].get("answerer"):
-        return result
+    """Run a stage and broker blocking questions through Claude Answerer."""
+    max_rounds = int(config.get("max_question_rounds", 4))
+    result = run_stage(
+        name, ctx, config, required=required, check=check, extra=extra
+    )
     questions_file = ctx.run_dir / "questions.md"
     answers_file = ctx.run_dir / "answers.md"
+    conversation_file = ctx.run_dir / "conversation.md"
     for round_number in range(1, max_rounds + 1):
         questions = extract_questions(result.stdout + "\n" + result.stderr, config)
         if not questions:
             return result
+        if not config["commands"].get("answerer"):
+            raise RuntimeError(
+                f"{role_name(config, name)} asked a blocking question, "
+                "but commands.answerer is not configured"
+            )
         questions_file.write_text(
             "\n".join(
                 [f"# Questions from {role_name(config, name)} (round {round_number})", ""]
@@ -671,6 +680,13 @@ def run_stage_with_answers(
                 + [""]
             ),
             encoding="utf-8",
+        )
+        append_conversation(
+            conversation_file,
+            role_name(config, name),
+            round_number,
+            "Questions",
+            "\n".join(f"- {question}" for question in questions),
         )
         add_message(
             ctx,
@@ -686,10 +702,54 @@ def run_stage_with_answers(
             {"question_round": round_number, "questioner": name},
         )
         run_stage("answerer", ctx, config, required=True)
+        answers = (
+            answers_file.read_text(encoding="utf-8", errors="replace")
+            if answers_file.exists()
+            else ""
+        )
+        append_conversation(
+            conversation_file,
+            role_name(config, "answerer"),
+            round_number,
+            "Answers",
+            answers or "(no answer produced)",
+        )
         capture_artifact_message(ctx, "answerer", config, answers_file)
         update_state(ctx, "running", name, {"question_round": round_number})
-        result = run_stage(name, ctx, config, required=required)
+        result = run_stage(
+            name, ctx, config, required=required, check=check, extra=extra
+        )
+
+    unresolved = extract_questions(result.stdout + "\n" + result.stderr, config)
+    if unresolved:
+        add_message(
+            ctx,
+            name,
+            role_name(config, name),
+            "Unresolved Questions",
+            "\n".join(f"- {question}" for question in unresolved),
+        )
+        raise RuntimeError(
+            f"{role_name(config, name)} still has unresolved questions after "
+            f"{max_rounds} conversation rounds"
+        )
     return result
+
+
+def append_conversation(
+    path: Path,
+    speaker: str,
+    round_number: int,
+    kind: str,
+    body: str,
+) -> None:
+    if not path.exists():
+        path.write_text("# Agent Conversation\n\n", encoding="utf-8")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            f"## Round {round_number}: {speaker} — {kind}\n\n"
+            f"{body.strip()}\n\n"
+        )
 
 
 def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
@@ -723,7 +783,13 @@ def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
             tester.stderr or tester.stdout or "Test command failed.",
         )
         update_state(ctx, "running", "fixer", {"fix_attempt": attempt + 1})
-        run_stage("fixer", ctx, config, required=True, extra={"attempt": str(attempt + 1)})
+        run_stage_with_answers(
+            "fixer",
+            ctx,
+            config,
+            required=True,
+            extra={"attempt": str(attempt + 1)},
+        )
         snapshot_worktree(ctx, f"05-fix-{attempt + 1}")
     return False
 
@@ -762,7 +828,7 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
             return False
 
         update_state(ctx, "running", "review_fixer", {"review_fix_attempt": attempt + 1})
-        run_stage(
+        run_stage_with_answers(
             "review_fixer",
             ctx,
             config,
@@ -816,6 +882,7 @@ def finish(
         f"- Brainstorm: `{ctx.brainstorm_file}`",
         f"- Plan: `{ctx.plan_file}`",
         f"- Architecture: `{ctx.architecture_file}`",
+        f"- Agent conversation: `{ctx.run_dir / 'conversation.md'}`",
         f"- Test plan: `{ctx.test_plan_file}`",
         f"- Diff: `{ctx.diff_file}`",
         f"- Review: `{ctx.review_file}`",
@@ -1273,7 +1340,13 @@ def run_shards(
                         merge.stdout)
             if config["commands"].get("merge_fixer"):
                 update_state(ctx, "running", "merge_fixer")
-                run_stage("merge_fixer", integration_ctx, config, required=True, check=False)
+                run_stage_with_answers(
+                    "merge_fixer",
+                    integration_ctx,
+                    config,
+                    required=True,
+                    check=False,
+                )
                 conflict = subprocess.run(
                     ["git", "diff", "--check"], cwd=integration,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1293,7 +1366,9 @@ def run_shards(
 
     if config["commands"].get("integrator"):
         update_state(ctx, "running", "integrator")
-        run_stage("integrator", integration_ctx, config, required=False)
+        run_stage_with_answers(
+            "integrator", integration_ctx, config, required=False
+        )
         snapshot_worktree(integration_ctx, "09-integrated")
 
     tests_ok = run_tests_with_fixes(integration_ctx, config)
@@ -1449,6 +1524,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
+        "conversation_file": shlex.quote(str(ctx.run_dir / "conversation.md")),
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
         "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
@@ -1569,6 +1645,7 @@ def update_state(
         "brainstorm_file": str(ctx.brainstorm_file),
         "plan_file": str(ctx.plan_file),
         "architecture_file": str(ctx.architecture_file),
+        "conversation_file": str(ctx.run_dir / "conversation.md"),
         "test_plan_file": str(ctx.test_plan_file),
         "diff_file": str(ctx.diff_file),
         "review_file": str(ctx.review_file),
@@ -1914,6 +1991,7 @@ def render_dashboard(
         <p><a href="brainstorm.md">brainstorm.md</a></p>
         <p><a href="plan.md">plan.md</a></p>
         <p><a href="architecture.md">architecture.md</a></p>
+        <p><a href="conversation.md">conversation.md</a></p>
         <p><a href="test-plan.md">test-plan.md</a></p>
         <p><a href="diff.patch">diff.patch</a></p>
         <p><a href="review.md">review.md</a></p>

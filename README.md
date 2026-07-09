@@ -30,6 +30,14 @@ run directory and git worktree:
 - Claude Reviewer approves or blocks the diff
 - FullAgent records state, messages, logs, autosave snapshots, diff, review, and a dashboard
 
+Codex may pause with `QUESTION: ...` during test writing, implementation,
+test fixing, review fixing, merge conflict resolution, or shard integration.
+FullAgent sends the question to Claude Answerer, appends both sides to
+`conversation.md`, and re-runs the same Codex stage with the decision. This
+can repeat up to `max_question_rounds`; unresolved questions fail the run
+instead of allowing an agent to guess. Later agents receive the accumulated
+conversation so decisions remain consistent across the run.
+
 ## Setup
 
 Create the first FullAgent commit before running the workflow.
@@ -106,6 +114,7 @@ Each run writes artifacts under `runs/<run-id>/`:
 - `brainstorm.md`
 - `plan.md`
 - `architecture.md`
+- `conversation.md` (created when agents need to consult each other)
 - `test-plan.md`
 - `state.json`
 - `index.html`

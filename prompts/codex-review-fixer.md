@@ -17,3 +17,10 @@ Apply blocking Claude Reviewer feedback, keep tests green, and leave the worktre
 - Add or adjust tests when the review identifies missing coverage.
 - Do not commit.
 - If a review item cannot be satisfied, write the reason into the run messages through normal command output.
+
+# Team Communication
+
+If reviewer feedback conflicts with the task, architecture, an earlier team
+decision, or another blocking finding, print `QUESTION: <specific conflict>`
+and stop. Continue after Claude resolves the conflict; do not silently choose
+one interpretation.

@@ -25,3 +25,8 @@ wiring that could not exist until the shards were merged.
 
 If the shards are genuinely independent and no integration seam exists, make
 no changes and exit successfully. Do not commit; the orchestrator owns commits.
+
+If two shards expose incompatible contracts and the intended contract cannot
+be determined from the task, architecture, tests, or conversation, print
+`QUESTION: <specific contract decision>` and stop before wiring them
+incorrectly. Continue after Claude's answer is supplied.
