@@ -54,6 +54,17 @@ def test_integration_placeholders_are_rejected(tmp_path: Path):
     assert not fullagent.verify_integration_complete(ctx)
 
 
+def test_product_gitignore_excludes_generated_artifacts(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    fullagent.ensure_product_gitignore(ctx)
+    (ctx.worktree / "node_modules").mkdir()
+    (ctx.worktree / "node_modules" / "generated.js").write_text("generated")
+    (ctx.worktree / "app.py").write_text("print('ok')\n")
+
+    assert "node_modules/" in (ctx.worktree / ".gitignore").read_text()
+    assert "node_modules/generated.js" not in fullagent.changed_files(ctx)
+
+
 def test_test_runner_fails_when_no_tests_exist(tmp_path: Path):
     script = Path(__file__).parents[1] / "scripts" / "run_tests.py"
     result = subprocess.run(

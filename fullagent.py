@@ -30,7 +30,7 @@ DEFAULT_CONFIG = {
     "projects_dir": "../projects",
     "worktree_dir": "../worktrees",
     "max_fix_attempts": 3,
-    "max_review_attempts": 2,
+    "max_review_attempts": 4,
     "max_question_rounds": 4,
     "default_timeout_seconds": 1800,
     "stage_timeouts": {},
@@ -179,6 +179,7 @@ def main() -> int:
     create_worktree(ctx)
     if not verify_worktree_writable(ctx):
         return finish(ctx, "worktree_not_writable", config, args)
+    ensure_product_gitignore(ctx)
 
     status = "failed"
     try:
@@ -497,11 +498,14 @@ def configured_binaries(commands: dict[str, str]) -> list[str]:
         if not command:
             continue
         try:
-            first = shlex.split(command)[0]
+            first = shlex.split(command)[0].lstrip("({")
         except ValueError:
             continue
         if first and "/" not in first and first not in {"if", "test", "printf", "cat", "touch"}:
             binaries.add(first)
+        for token in shlex.split(command):
+            if token in {"claude", "codex", "git", "gh", "npm", "python3"}:
+                binaries.add(token)
     return sorted(binaries)
 
 
@@ -664,6 +668,27 @@ def verify_worktree_writable(ctx: RunContext) -> bool:
     except OSError as exc:
         add_message(ctx, "worktree", "FullAgent", "Worktree Not Writable", str(exc))
         return False
+
+
+DEFAULT_PRODUCT_IGNORES = [
+    ".DS_Store", ".env", ".venv/", "__pycache__/", "*.py[cod]",
+    ".pytest_cache/", "node_modules/", "dist/", "build/", "*.tsbuildinfo",
+    "coverage/", ".coverage", "data/",
+]
+
+
+def ensure_product_gitignore(ctx: RunContext) -> None:
+    path = ctx.worktree / ".gitignore"
+    existing = (
+        path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if path.exists() else []
+    )
+    missing = [pattern for pattern in DEFAULT_PRODUCT_IGNORES if pattern not in existing]
+    if missing:
+        with path.open("a", encoding="utf-8") as stream:
+            if existing and existing[-1].strip():
+                stream.write("\n")
+            stream.write("\n".join(missing) + "\n")
 
 
 def require_nonempty_artifact(path: Path, stage: str) -> None:
@@ -904,6 +929,15 @@ def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
 
 def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
     result = run_stage("reviewer", ctx, config, required=True, check=False)
+    if result.returncode != 0:
+        add_message(
+            ctx, "reviewer", role_name(config, "reviewer"),
+            "Reviewer Infrastructure Failure",
+            result.stderr or result.stdout or "Reviewer command failed.",
+        )
+        raise RuntimeError(
+            f"reviewer command failed with exit code {result.returncode}"
+        )
     text = ""
     if ctx.review_file.exists():
         text += ctx.review_file.read_text(encoding="utf-8", errors="replace")
@@ -959,6 +993,10 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
 
 
 def write_diff(ctx: RunContext, base: str = "HEAD") -> None:
+    subprocess.run(
+        ["git", "reset"], cwd=ctx.worktree,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+    )
     run(["git", "add", "-A", "-N"], ctx.worktree)
     result = run(["git", "diff", "--binary", base], ctx.worktree, capture=True)
     ctx.diff_file.write_text(result.stdout, encoding="utf-8")
@@ -1636,6 +1674,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "test_plan_file": shlex.quote(str(ctx.test_plan_file)),
         "diff_file": shlex.quote(str(ctx.diff_file)),
         "review_file": shlex.quote(str(ctx.review_file)),
+        "tester_log_file": shlex.quote(str(ctx.run_dir / "tester.log")),
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
