@@ -37,6 +37,14 @@ DEFAULT_CONFIG = {
     "child_process_timeout_seconds": 14400,
     "approval_pattern": "(?im)^\\s*APPROVED\\s*$",
     "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
+    "codex_quality": {
+        "enabled": True,
+        "write_agents_md": True,
+        "use_image_inputs": True,
+        "agent_skills": ["frontend-skill", "taste-skill", "stop-slop"],
+        "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
+        "frontend_visual_checks": True,
+    },
     "commands": {
         "skill_detector": "",
         "brainstormer": "",
@@ -49,6 +57,7 @@ DEFAULT_CONFIG = {
         "fixer": "",
         "reviewer": "",
         "review_fixer": "",
+        "visual_verifier": "",
         "judge": "",
         "splitter": "",
         "merge_fixer": "",
@@ -73,6 +82,7 @@ DEFAULT_CONFIG = {
         "fixer": "Codex Fixer",
         "reviewer": "Claude Reviewer",
         "review_fixer": "Codex Review Fixer",
+        "visual_verifier": "Visual Verifier",
         "judge": "Claude Judge",
         "splitter": "Claude Splitter",
         "merge_fixer": "Codex Merge Fixer",
@@ -96,6 +106,17 @@ PLACEHOLDER_TASK_PATTERNS = [
     r"^만들고\s*싶은\s*것$",
 ]
 
+IMAGE_ATTACHMENT_SUFFIXES = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic",
+}
+
+TEXT_ATTACHMENT_SUFFIXES = {
+    ".txt", ".md", ".markdown", ".rst", ".json", ".yaml", ".yml", ".toml",
+    ".csv", ".tsv", ".html", ".css", ".js", ".jsx", ".ts", ".tsx", ".py",
+}
+
+FULLAGENT_AGENTS_START = "<!-- FULLAGENT:codex-quality:start -->"
+FULLAGENT_AGENTS_END = "<!-- FULLAGENT:codex-quality:end -->"
 
 @dataclass(frozen=True)
 class RunContext:
@@ -181,6 +202,7 @@ def main() -> int:
     if not verify_worktree_writable(ctx):
         return finish(ctx, "worktree_not_writable", config, args)
     ensure_product_gitignore(ctx)
+    write_codex_agents_md(ctx, config)
 
     status = "failed"
     try:
@@ -226,6 +248,8 @@ def main() -> int:
             return finish(ctx, status, config, args)
         snapshot_worktree(ctx, "05-green")
 
+        run_visual_verifier(ctx, config)
+
         approved = run_review_loop(ctx, config)
         if not approved:
             status = "review_rejected"
@@ -233,6 +257,10 @@ def main() -> int:
 
         if args.commit:
             update_state(ctx, "running", "commit")
+            # Shard mode strips the managed AGENTS.md block before committing
+            # shard branches; the single-run commit must do the same so the
+            # orchestrator's injected context never lands in product history.
+            strip_codex_agents_md(ctx.worktree)
             before_commit = git_head(ctx.worktree)
             run_stage("commit", ctx, config, required=True)
             if git_head(ctx.worktree) == before_commit:
@@ -362,8 +390,36 @@ def compose_task(args: argparse.Namespace) -> str:
         if not path_value:
             continue
         path = Path(path_value).expanduser().resolve()
-        parts.extend(["", f"# {label}: {path}", "", path.read_text(encoding="utf-8")])
+        parts.extend(format_task_attachment(label, path))
     return "\n".join(parts).strip()
+
+
+def format_task_attachment(label: str, path: Path) -> list[str]:
+    if not path.exists():
+        raise SystemExit(f"{label} file does not exist: {path}")
+
+    suffix = path.suffix.lower()
+    header = ["", f"# {label}: {path}", ""]
+    if suffix in IMAGE_ATTACHMENT_SUFFIXES:
+        return header + [
+            f"Image attachment path: `{path}`",
+            "",
+            "FullAgent should pass this file to Codex visual input (`--image`) "
+            "when Codex quality image inputs are enabled.",
+        ]
+
+    if suffix and suffix not in TEXT_ATTACHMENT_SUFFIXES:
+        try:
+            return header + [path.read_text(encoding="utf-8")]
+        except UnicodeDecodeError:
+            return header + [
+                f"Binary attachment path: `{path}`",
+                "",
+                "The file is not UTF-8 text. Agents should inspect it with an "
+                "appropriate tool when needed.",
+            ]
+
+    return header + [path.read_text(encoding="utf-8")]
 
 
 def init_project(repo: Path, *, force: bool) -> int:
@@ -402,6 +458,7 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
 
     for prompt in [
         "skill-detector.md",
+        "codex-quality.md",
         "claude-brainstormer.md",
         "claude-planner.md",
         "claude-architect.md",
@@ -501,6 +558,22 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
     if bad_fields:
         raise SystemExit(
             "fullagent.json has invalid numeric settings: " + ", ".join(bad_fields)
+        )
+    quality = config.get("codex_quality", {})
+    if not isinstance(quality, dict):
+        raise SystemExit(f"codex_quality must be an object, got {type(quality).__name__}")
+    bad_quality = []
+    for field in ("agent_skills", "optional_search_mcp"):
+        value = quality.get(field, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            bad_quality.append(f"codex_quality.{field}={value!r} (must be a list of strings)")
+    for field in ("enabled", "write_agents_md", "use_image_inputs", "frontend_visual_checks"):
+        value = quality.get(field, True)
+        if not isinstance(value, bool):
+            bad_quality.append(f"codex_quality.{field}={value!r} (must be true/false)")
+    if bad_quality:
+        raise SystemExit(
+            "fullagent.json has invalid codex_quality settings: " + ", ".join(bad_quality)
         )
 
 
@@ -721,6 +794,155 @@ def ensure_product_gitignore(ctx: RunContext) -> None:
             stream.write("\n".join(missing) + "\n")
 
 
+def codex_quality_config(config: dict[str, Any]) -> dict[str, Any]:
+    quality = config.get("codex_quality", {})
+    return quality if isinstance(quality, dict) else {}
+
+
+def codex_quality_enabled(config: dict[str, Any]) -> bool:
+    return bool(codex_quality_config(config).get("enabled", True))
+
+
+def write_codex_agents_md(ctx: RunContext, config: dict[str, Any]) -> None:
+    quality = codex_quality_config(config)
+    if not codex_quality_enabled(config) or not quality.get("write_agents_md", True):
+        return
+
+    path = ctx.worktree / "AGENTS.md"
+    existing = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    block = render_codex_agents_block(ctx, config)
+    managed = f"{FULLAGENT_AGENTS_START}\n{block}\n{FULLAGENT_AGENTS_END}"
+
+    if FULLAGENT_AGENTS_START in existing and FULLAGENT_AGENTS_END in existing:
+        pattern = re.compile(
+            re.escape(FULLAGENT_AGENTS_START)
+            + r".*?"
+            + re.escape(FULLAGENT_AGENTS_END),
+            flags=re.DOTALL,
+        )
+        updated = pattern.sub(managed, existing)
+    elif existing.strip():
+        updated = existing.rstrip() + "\n\n" + managed + "\n"
+    else:
+        updated = managed + "\n"
+
+    path.write_text(updated, encoding="utf-8")
+    update_state(ctx, "running", "codex_context", {"codex_agents_file": str(path)})
+    add_message(
+        ctx,
+        "codex_context",
+        "FullAgent Codex Context",
+        "AGENTS.md Updated",
+        f"Injected Codex quality context into `{path}`.",
+    )
+
+
+def strip_codex_agents_md(worktree: Path) -> None:
+    path = worktree / "AGENTS.md"
+    if not path.exists():
+        return
+    existing = path.read_text(encoding="utf-8", errors="replace")
+    if FULLAGENT_AGENTS_START not in existing or FULLAGENT_AGENTS_END not in existing:
+        return
+    pattern = re.compile(
+        re.escape(FULLAGENT_AGENTS_START)
+        + r".*?"
+        + re.escape(FULLAGENT_AGENTS_END),
+        flags=re.DOTALL,
+    )
+    updated = pattern.sub("", existing).strip()
+    if updated:
+        path.write_text(updated + "\n", encoding="utf-8")
+    else:
+        path.unlink()
+
+
+def render_codex_agents_block(ctx: RunContext, config: dict[str, Any]) -> str:
+    quality = codex_quality_config(config)
+    skills = quality.get("agent_skills") or []
+    search_tools = quality.get("optional_search_mcp") or []
+    image_paths = task_image_paths(ctx)
+
+    lines = [
+        "# FullAgent Codex Collaboration",
+        "",
+        "This managed block gives Codex the same pinned context every time it",
+        "works in this product worktree. Preserve user-authored AGENTS.md content",
+        "outside this block.",
+        "",
+        "## Goal Contract",
+        "",
+        f"- Run ID: `{ctx.run_id}`",
+        f"- Task: `{ctx.task_file}`",
+        f"- Plan: `{ctx.plan_file}`",
+        f"- Architecture: `{ctx.architecture_file}`",
+        f"- Test plan: `{ctx.test_plan_file}`",
+        f"- Agent conversation: `{ctx.run_dir / 'conversation.md'}`",
+        "",
+        "Treat those files as the persistent goal context. Do not drift from the",
+        "task, plan, or architecture as the run gets longer.",
+        "",
+        "## Planning Protocol",
+        "",
+        "- Before editing, inspect the repository and map the change to the",
+        "  architecture's module boundaries.",
+        "- Keep a concise implementation checklist in mind or in command output",
+        "  when useful, then execute it.",
+        "- If the plan, architecture, or prior conversation leaves a blocking",
+        "  decision unresolved, print `QUESTION: <specific question>` and stop.",
+        "",
+        "## Codex Skill Policy",
+        "",
+    ]
+    if skills:
+        lines.append(
+            "- Use these Codex/Agent Skills when they are installed or available: "
+            + ", ".join(f"`{skill}`" for skill in skills)
+            + "."
+        )
+    lines.extend(
+        [
+            "- If a named skill is unavailable, enforce its intent directly: polished",
+            "  frontend implementation, production copy, restrained layout, and no",
+            "  generic scaffold UI.",
+        ]
+    )
+    if search_tools:
+        lines.append(
+            "- Prefer enhanced code-search MCPs when available ("
+            + ", ".join(f"`{tool}`" for tool in search_tools)
+            + "); otherwise use `rg`/`rg --files` first."
+        )
+    lines.extend(
+        [
+            "",
+            "## Quality Gates",
+            "",
+            "- Follow the architecture file as a binding module map; keep entrypoints",
+            "  thin and split UI, routing, domain logic, persistence, configuration,",
+            "  contracts, and tests into cohesive files when those concerns exist.",
+            "- For frontend work, build the actual usable screen first. Avoid landing",
+            "  pages unless the task asks for one.",
+            "- Verify behavior with the configured tests. For changed UI, use",
+            "  Playwright/browser checks when available and fix visible layout,",
+            "  console, loading, empty, and error-state problems before review.",
+        ]
+    )
+    if image_paths:
+        lines.extend(
+            [
+                "",
+                "## Visual Inputs",
+                "",
+                "FullAgent detected design image attachments and passes them to Codex",
+                "with `--image` when the configured command includes",
+                "`{codex_image_args}`:",
+            ]
+        )
+        lines.extend(f"- `{path}`" for path in image_paths)
+    return "\n".join(lines)
+
+
 def require_nonempty_artifact(path: Path, stage: str) -> None:
     if not path.exists() or not path.read_text(encoding="utf-8", errors="replace").strip():
         raise RuntimeError(f"{stage} completed without producing {path.name}")
@@ -736,6 +958,37 @@ def changed_files(ctx: RunContext, base: str = "HEAD") -> list[str]:
         check=True,
     )
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def task_image_paths(ctx: RunContext) -> list[Path]:
+    if not ctx.task_file.exists():
+        return []
+    text = ctx.task_file.read_text(encoding="utf-8", errors="replace")
+    candidates = re.findall(r"`([^`]+)`", text)
+    candidates.extend(
+        match.strip(".,);]")
+        for match in re.findall(r"(?<!`)((?:~|/)[^\s`]+)", text)
+    )
+
+    paths = []
+    seen = set()
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        if path.suffix.lower() not in IMAGE_ATTACHMENT_SUFFIXES:
+            continue
+        resolved = path.resolve()
+        if resolved in seen or not resolved.exists():
+            continue
+        seen.add(resolved)
+        paths.append(resolved)
+    return paths
+
+
+def codex_image_args(ctx: RunContext) -> str:
+    args = []
+    for image_path in task_image_paths(ctx):
+        args.extend(["--image", str(image_path)])
+    return " ".join(shlex.quote(arg) for arg in args)
 
 
 def git_head(repo: Path) -> str:
@@ -1017,6 +1270,33 @@ def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
     return False
 
 
+FRONTEND_SUFFIXES = {
+    ".html", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+}
+
+
+def touches_frontend(ctx: RunContext, base: str = "HEAD") -> bool:
+    return any(Path(name).suffix.lower() in FRONTEND_SUFFIXES for name in changed_files(ctx, base))
+
+
+def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HEAD") -> None:
+    """Optionally render the actual product (via a project-supplied Playwright/browser
+    script) and hand the reviewer real evidence instead of a text-only diff read. Text
+    review alone cannot catch bugs that only exist visually — e.g. a CSS rule that ties
+    in specificity with a `[hidden]` toggle and keeps a loading skeleton stuck on screen
+    forever while the DOM underneath is completely correct. This stage is opt-in
+    (commands.visual_verifier) and never blocks the run by itself; it only feeds
+    visual_report.md to the reviewer."""
+    if not config["commands"].get("visual_verifier"):
+        return
+    if not touches_frontend(ctx, base):
+        return
+    update_state(ctx, "running", "visual_verifier")
+    run_stage("visual_verifier", ctx, config, required=False, check=False)
+    visual_report_file = ctx.run_dir / "visual_report.md"
+    capture_artifact_message(ctx, "visual_verifier", config, visual_report_file)
+
+
 def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
     result = run_stage("reviewer", ctx, config, required=True, check=False)
     if result.returncode != 0:
@@ -1086,6 +1366,7 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
                 "Review feedback was applied, but the test/fixer loop could not reach green.",
             )
             return False
+        run_visual_verifier(ctx, config, base=diff_base)
     return False
 
 
@@ -1126,6 +1407,7 @@ def finish(
         f"- Plan: `{ctx.plan_file}`",
         f"- Architecture: `{ctx.architecture_file}`",
         f"- Agent conversation: `{ctx.run_dir / 'conversation.md'}`",
+        f"- Codex context: `{ctx.worktree / 'AGENTS.md'}`",
         f"- Test plan: `{ctx.test_plan_file}`",
         f"- Diff: `{ctx.diff_file}`",
         f"- Review: `{ctx.review_file}`",
@@ -1514,7 +1796,7 @@ def run_shards(
         )
         shard_task = (
             f"{shard['body']}\n\n# 전체 목표 (참고용, 다른 조각은 구현하지 말 것)\n\n"
-            f"{args.task}\n\n# Shared Architecture Contract\n\n{architecture}\n\n"
+            f"{task}\n\n# Shared Architecture Contract\n\n{architecture}\n\n"
             "Preserve this architecture and implement only the module assigned to this shard."
         )
         command = [
@@ -1582,6 +1864,7 @@ def run_shards(
 
     # Commit each shard branch, then merge them into one integration worktree.
     for result in results:
+        strip_codex_agents_md(Path(result["worktree"]))
         subprocess.run(["git", "add", "-A"], cwd=result["worktree"], check=True)
         subprocess.run(
             ["git", "commit", "-m", f"Shard: {result['title']}"],
@@ -1642,6 +1925,7 @@ def run_shards(
                 report_shards(ctx, repo, results, None, "merge_failed", base_sha)
                 return 1
     snapshot_worktree(integration_ctx, "08-merged")
+    write_codex_agents_md(integration_ctx, config)
 
     if config["commands"].get("integrator"):
         update_state(ctx, "running", "integrator")
@@ -1660,6 +1944,7 @@ def run_shards(
     if not tests_ok:
         report_shards(ctx, repo, results, integrated_branch, "tests_failed", base_sha)
         return 1
+    run_visual_verifier(integration_ctx, config, base=base_sha)
     approved = run_review_loop(integration_ctx, config, diff_base=base_sha)
     status = "approved" if approved else "review_rejected"
 
@@ -1719,7 +2004,7 @@ def run_stage(
             raise SystemExit(f"Missing command: commands.{name} in fullagent.json")
         return subprocess.CompletedProcess(args=name, returncode=0, stdout="", stderr="")
 
-    values = template_values(ctx)
+    values = template_values(ctx, config)
     if extra:
         values.update(extra)
     rendered = command.format(**values)
@@ -1810,7 +2095,13 @@ def stage_cwd(ctx: RunContext) -> Path:
     return ctx.worktree if ctx.worktree.exists() else ctx.repo
 
 
-def template_values(ctx: RunContext) -> dict[str, str]:
+def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> dict[str, str]:
+    quality = codex_quality_config(config or {})
+    image_args = (
+        codex_image_args(ctx)
+        if codex_quality_enabled(config or {}) and quality.get("use_image_inputs", True)
+        else ""
+    )
     return {
         "repo": shlex.quote(str(ctx.repo)),
         "control_repo": shlex.quote(str(ctx.control_repo)),
@@ -1823,14 +2114,18 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "test_plan_file": shlex.quote(str(ctx.test_plan_file)),
         "diff_file": shlex.quote(str(ctx.diff_file)),
         "review_file": shlex.quote(str(ctx.review_file)),
+        "visual_report_file": shlex.quote(str(ctx.run_dir / "visual_report.md")),
         "tester_log_file": shlex.quote(str(ctx.run_dir / "tester.log")),
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
         "conversation_file": shlex.quote(str(ctx.run_dir / "conversation.md")),
+        "agents_file": shlex.quote(str(ctx.worktree / "AGENTS.md")),
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
         "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
+        "codex_quality_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-quality.md")),
+        "codex_image_args": image_args,
         "skill_detector_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "skill-detector.md")),
         "brainstormer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-brainstormer.md")),
         "planner_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-planner.md")),
@@ -1870,6 +2165,7 @@ def auto_detect_skills(ctx: RunContext, task: str) -> None:
         "testing": ["test", "tdd", "테스트", "검증"],
         "docs": ["readme", "문서", "docs", "documentation"],
         "git": ["branch", "commit", "pr", "worktree", "브랜치", "커밋"],
+        "codex-image-input": ["image attachment path", ".png", ".jpg", ".jpeg", ".webp"],
     }
     lowered = task.lower()
     detected = [
@@ -1879,6 +2175,11 @@ def auto_detect_skills(ctx: RunContext, task: str) -> None:
     ]
     if not detected:
         detected = ["general"]
+    if "frontend" in detected:
+        detected.extend(["frontend-skill", "taste-skill", "stop-slop", "visual-verification"])
+    if "codex-image-input" in detected and "frontend" not in detected:
+        detected.append("visual-reference")
+    detected = list(dict.fromkeys(detected))
     update_state(ctx, "running", "skill_detector", {"detected_skills": detected})
     add_message(
         ctx,

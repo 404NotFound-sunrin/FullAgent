@@ -35,6 +35,42 @@ sharding, testing, integration, and review agents must follow.
 - This is modular file organization inside one product, not a requirement to
   create microservices, packages, or abstractions the product does not need.
 
+# Full-Stack Completeness
+
+The product is not done when the API works; it is done when a user can
+actually see and use the result. Treat a backend-only change to a product
+that has a UI as an incomplete deliverable, not a smaller version of the task.
+
+- If the product has a frontend and the task adds or changes user-facing
+  capability, the architecture must name both the backend piece (endpoint,
+  service, schema) and the specific frontend file(s)/component(s) that call
+  it, render it, and expose it somewhere a user can reach (nav link, page,
+  button) — not just an endpoint that nothing links to.
+- If a capability is deliberately backend-only (internal tooling, health
+  checks, admin/API-only surface, a library with no UI), say so explicitly in
+  the rationale. Silence is treated as an oversight, not a decision.
+- For any UI element with multiple states (loading, empty, error, success),
+  name all of them in the module ownership table or test layout. Do not
+  leave "loading" as the only state a reviewer can find in the diff.
+- Before assigning a frontend file to the plan, check how existing similar UI
+  in the repo already toggles visibility (e.g. a `hidden` attribute, a CSS
+  class, inline `style.display`). If the task touches that mechanism, call
+  out the existing convention explicitly so the implementer reuses it instead
+  of adding a second, conflicting way to hide/show the same kind of element
+  (e.g. a CSS class rule that always wins over the `hidden` attribute).
+
+# Design Direction
+
+- If a `taste-skill` or `frontend-design` skill is available in this
+  environment, use it while writing the design direction below.
+- For user-facing work, include a short design direction in the architecture:
+  the type scale, spacing rhythm, palette (one accent), and motion intent the
+  implementer must follow — derived from the product's existing design
+  language when one exists, or deliberately chosen for a greenfield product.
+  One paragraph is enough; the goal is that the implementer never has to
+  invent taste mid-implementation, because invented-on-the-spot taste is how
+  generic "AI default" UI happens.
+
 # Required Output
 
 1. Architecture style and rationale
@@ -42,9 +78,11 @@ sharding, testing, integration, and review agents must follow.
 3. Module ownership table: module, responsibility, public API, dependencies
 4. Dependency direction rules
 5. Composition root and cross-module wiring
-6. Test layout
-7. Shard ownership suggestions
-8. Modularity acceptance checks
+6. Frontend/UI wiring: which file renders this, which states it must handle,
+   and where a user reaches it — or an explicit "backend-only" justification
+7. Test layout
+8. Shard ownership suggestions
+9. Modularity acceptance checks
 
 Be specific enough that implementers can create the directories and files
 without inventing an architecture during coding. Do not edit files.

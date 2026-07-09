@@ -19,7 +19,7 @@ def init_repo(path: Path) -> None:
     )
 
 
-def run_case(tmp_path: Path, implementer: str, reviewer: str):
+def run_case(tmp_path: Path, implementer: str, reviewer: str, extra_args: list[str] | None = None):
     control = tmp_path / "control"
     product = tmp_path / "product"
     control.mkdir()
@@ -50,7 +50,7 @@ def run_case(tmp_path: Path, implementer: str, reviewer: str):
     result = subprocess.run(
         [
             "python3", "fullagent.py", "build product", "--target-repo",
-            str(product), "--fast",
+            str(product), "--fast", *(extra_args or []),
         ],
         cwd=control, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         timeout=30,
@@ -96,3 +96,23 @@ def test_real_code_tests_and_exact_approval_succeed(tmp_path: Path):
     )
     assert result.returncode == 0
     assert state["status"] == "approved"
+
+
+def test_commit_strips_managed_agents_block(tmp_path: Path):
+    result, state, _ = run_case(
+        tmp_path,
+        "printf 'value = 1\\n' > app.py; printf 'def test_ok(): assert True\\n' > test_app.py",
+        "printf 'Review complete.\\n\\nAPPROVED\\n' > {review_file}",
+        extra_args=["--commit"],
+    )
+    assert result.returncode == 0
+    assert state["status"] == "approved"
+    worktree = Path(state["worktree"])
+    committed = subprocess.run(
+        ["git", "show", "HEAD:AGENTS.md"], cwd=worktree,
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    # AGENTS.md must either be absent from the commit entirely or contain no
+    # trace of the orchestrator's managed block.
+    if committed.returncode == 0:
+        assert "FULLAGENT:codex-quality" not in committed.stdout

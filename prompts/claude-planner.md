@@ -26,3 +26,11 @@ Write a concise Markdown plan with these sections:
 - Identify distinct product capabilities and responsibilities for the Architect
   to turn into module boundaries. Do not funnel an entire non-trivial product
   into one application file.
+- If the product has a frontend and the task is user-facing, "smallest
+  coherent implementation" still includes wiring the result into the UI —
+  a working endpoint nobody can reach from the product's screens is not a
+  smaller version of the task, it is an incomplete one. Only skip the
+  frontend when the capability is genuinely backend-only (say so explicitly).
+- Test strategy must include how to verify the change is visible and usable
+  end-to-end (which page/URL to check, which states to look at), not only
+  which automated tests to run.

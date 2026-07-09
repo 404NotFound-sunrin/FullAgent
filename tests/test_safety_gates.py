@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import shlex
 from pathlib import Path
 
 import fullagent
@@ -73,3 +74,69 @@ def test_test_runner_fails_when_no_tests_exist(tmp_path: Path):
     )
     assert result.returncode == 2
     assert "FULLAGENT_TESTS_MISSING" in result.stderr
+
+
+def test_image_design_attachment_is_referenced_without_text_decoding(tmp_path: Path):
+    image = tmp_path / "design.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    section = "\n".join(fullagent.format_task_attachment("Design Notes", image))
+
+    assert "Image attachment path" in section
+    assert f"`{image.resolve()}`" in section
+    assert "Codex visual input" in section
+
+
+def test_codex_image_args_extracts_quoted_image_paths(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    image = tmp_path / "design mock.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    fullagent.write_task(ctx, f"Use this design: `{image.resolve()}`")
+
+    args = fullagent.codex_image_args(ctx)
+
+    assert shlex.split(args) == ["--image", str(image.resolve())]
+
+
+def test_template_values_can_disable_codex_image_inputs(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    image = tmp_path / "design.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    fullagent.write_task(ctx, f"Use this design: `{image.resolve()}`")
+
+    values = fullagent.template_values(
+        ctx, {"codex_quality": {"enabled": True, "use_image_inputs": False}}
+    )
+
+    assert values["codex_image_args"] == ""
+
+
+def test_write_codex_agents_md_preserves_existing_content(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    fullagent.write_task(ctx, "Build a polished React UI")
+    agents = ctx.worktree / "AGENTS.md"
+    agents.write_text("# Product Rules\n\nKeep domain naming stable.\n", encoding="utf-8")
+
+    fullagent.write_codex_agents_md(ctx, fullagent.DEFAULT_CONFIG)
+    fullagent.write_codex_agents_md(ctx, fullagent.DEFAULT_CONFIG)
+    text = agents.read_text(encoding="utf-8")
+
+    assert "# Product Rules" in text
+    assert text.count(fullagent.FULLAGENT_AGENTS_START) == 1
+    assert "Goal Contract" in text
+    assert "`frontend-skill`" in text
+    assert "`stop-slop`" in text
+
+
+def test_strip_codex_agents_md_removes_only_managed_block(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    fullagent.write_task(ctx, "Build a polished React UI")
+    agents = ctx.worktree / "AGENTS.md"
+    agents.write_text("# Product Rules\n\nKeep domain naming stable.\n", encoding="utf-8")
+    fullagent.write_codex_agents_md(ctx, fullagent.DEFAULT_CONFIG)
+
+    fullagent.strip_codex_agents_md(ctx.worktree)
+    text = agents.read_text(encoding="utf-8")
+
+    assert "# Product Rules" in text
+    assert fullagent.FULLAGENT_AGENTS_START not in text

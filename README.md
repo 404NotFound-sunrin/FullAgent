@@ -9,10 +9,11 @@ separate Git repository.
 2. Create an isolated git worktree
 3. Plan the implementation
 4. Design project modules, boundaries, and directory ownership
-5. Execute the plan
-6. Run TDD-style tests and fixer loops
-7. Request code and modularity review
-8. Finish the branch, report, and optionally commit or PR
+5. Inject Codex quality context into the product `AGENTS.md`
+6. Execute the plan
+7. Run TDD-style tests and fixer loops
+8. Request code, visual, and modularity review
+9. Finish the branch, report, and optionally commit or PR
 
 It treats Claude and Codex as separate collaborators working through the same
 run directory and git worktree:
@@ -25,6 +26,7 @@ run directory and git worktree:
 - Codex Test Writer creates focused tests before implementation when possible
 - Codex Implementer edits code in the worktree
 - Claude Answerer resolves `QUESTION:` lines raised by Codex mid-stage
+- FullAgent writes a managed Codex quality block into product `AGENTS.md`
 - Test Runner executes the configured test command
 - Codex Fixer repairs failing tests until the retry limit is reached
 - Claude Reviewer approves or blocks the diff
@@ -56,11 +58,55 @@ git commit -m "Initial FullAgent scaffold"
 
 Then edit `fullagent.json` so each command matches the CLIs you actually use.
 The default example assumes `claude`, `codex`, `npm`, and `gh` are available.
+The bundled config uses Claude Sonnet low effort for Claude stages and Codex
+`gpt-5.4` low reasoning effort for Codex stages.
 
 Run a preflight before sleeping:
 
 ```bash
 python3 fullagent.py --doctor
+```
+
+## Codex Quality Layer
+
+FullAgent maps the high-quality Codex habits into the repeatable pipeline
+instead of relying on an interactive chat staying on track:
+
+- `/goal` equivalent: every run pins `task.md`, `plan.md`, `architecture.md`,
+  `test-plan.md`, and `conversation.md`, then writes those paths into the
+  product worktree's `AGENTS.md`.
+- `/plan` equivalent: Claude Planner and Claude Architect produce the plan and
+  module map before Codex edits files. Codex also receives a
+  `CODEX_QUALITY_PROFILE` prompt that tells it to inspect, plan, implement,
+  and verify.
+- Agent Skills: `codex_quality.agent_skills` defaults to `frontend-skill`,
+  `taste-skill`, and `stop-slop`. If those skills are installed, Codex is
+  instructed to use them; if not, the same quality rules are enforced inline.
+- Claude stages use the same skills: the architect prompt invokes
+  `taste-skill`/`frontend-design` (when installed) to write a binding design
+  direction into `architecture.md`, and the reviewer prompt uses them to
+  judge UI against real design taste — generic "AI default" UI is a blocking
+  review finding, not a nit.
+- Search: Codex is told to prefer WarpGrep / `@morphllm/morphmcp` when
+  available, and to fall back to `rg` / `rg --files`.
+- Visual input: when `--design` points at an image file, FullAgent records the
+  image in `task.md` and passes it to Codex stages with `codex exec --image`
+  through the `{codex_image_args}` command placeholder.
+- Visual verification: `commands.visual_verifier` is optional, but when set it
+  runs after green tests for frontend diffs and feeds `visual_report.md` into
+  Claude Reviewer.
+
+Relevant config:
+
+```json
+"codex_quality": {
+  "enabled": true,
+  "write_agents_md": true,
+  "use_image_inputs": true,
+  "agent_skills": ["frontend-skill", "taste-skill", "stop-slop"],
+  "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
+  "frontend_visual_checks": true
+}
 ```
 
 ## Run
@@ -120,6 +166,7 @@ Each run writes artifacts under `runs/<run-id>/`:
 - `brainstorm.md`
 - `plan.md`
 - `architecture.md`
+- generated or updated product `AGENTS.md` inside the run worktree
 - `conversation.md` (created when agents need to consult each other)
 - `test-plan.md`
 - `state.json`
@@ -151,10 +198,12 @@ User
       -> Claude Brainstormer
       -> Git Worktree
       -> Claude Planner
+      -> Codex AGENTS.md Context
       -> Codex Test Writer
       -> Codex Implementer
       -> Test Runner
       -> Codex Fixer
+      -> Visual Verifier (optional)
       -> Claude Reviewer
       -> Codex Review Fixer
       -> Commit / PR
@@ -243,6 +292,30 @@ included. `max_question_rounds` caps the back-and-forth per stage. Leave
 `default_timeout_seconds` and `stage_timeouts` prevent stalled Claude, Codex, or
 test commands from hanging indefinitely. Timed-out stages write logs and still
 produce a report.
+
+## Visual Verification (optional)
+
+Claude Reviewer only reads the diff, plan, and architecture.md — it has never
+actually rendered a page. That is exactly how a real bug shipped once: a CSS
+rule tied in specificity with a `[hidden]` toggle and left a loading skeleton
+stuck on screen forever, while the DOM and API underneath were completely
+correct. A text-only review cannot catch that class of bug.
+
+Set `commands.visual_verifier` to a script that starts the product's dev
+server, visits the changed pages with a real browser, and writes
+`visual_report.md` — see `scripts/visual_verify_example.py` for a Playwright
+based template (`pip install playwright && playwright install chromium`).
+The stage only runs when a diff touches frontend files (`.html`, `.css`,
+`.js`/`.jsx`/`.ts`/`.tsx`, `.vue`, `.svelte`), never blocks the run by itself,
+and its report is handed to Claude Reviewer as `VISUAL_REPORT`. Leave
+`commands.visual_verifier` empty (the default) to skip it entirely.
+
+If a `frontend-design`, `taste-skill`, animation-polish, or Figma MCP skill
+is installed in your local Claude Code environment, the architect,
+implementer, and reviewer prompts already tell agents to use it for UI work
+and to match a `--design` reference file when one is provided — FullAgent
+does not hard-code those integrations, it just leaves the door open for
+whatever skills/tools your `claude` CLI has available.
 
 ## Claude Team + Codex
 
