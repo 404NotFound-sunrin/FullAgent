@@ -48,6 +48,7 @@ DEFAULT_CONFIG = {
         "judge": "",
         "splitter": "",
         "merge_fixer": "",
+        "integrator": "",
         "commit": "git add -A && git commit -m {quoted_title}",
         "pr": "",
     },
@@ -70,6 +71,7 @@ DEFAULT_CONFIG = {
         "judge": "Claude Judge",
         "splitter": "Claude Splitter",
         "merge_fixer": "Codex Merge Fixer",
+        "integrator": "Codex Integrator",
         "commit": "Git Committer",
         "pr": "GitHub Publisher",
     },
@@ -363,6 +365,7 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         "claude-judge.md",
         "claude-splitter.md",
         "codex-merge-fixer.md",
+        "codex-integrator.md",
         "codex-fixer.md",
         "codex-review-fixer.md",
         "claude-reviewer.md",
@@ -1090,10 +1093,28 @@ def run_shards(
         add_message(ctx, "shard", "FullAgent Shards", f"Shard Finished: {shard['title']}",
                     f"`{cid}` → `{status}`")
 
-    failed = [r for r in results if r["status"] != "approved"]
+    failed = [
+        r for r in results
+        if r["status"] in {"failed", "tests_failed", "interrupted"}
+    ]
     if failed:
         report_shards(ctx, repo, results, None, "shards_failed", base_sha)
         return 1
+
+    carried_rejections = [r for r in results if r["status"] == "review_rejected"]
+    if carried_rejections:
+        add_message(
+            ctx,
+            "shard",
+            "FullAgent Shards",
+            "Rejected shard reviews carried into integration",
+            "These shards are test-green but did not receive individual review approval. "
+            "Their changes will be gated by the integrated test and review pass:\n\n"
+            + "\n".join(
+                f"- `{result['run_id']}`: {result['title']}"
+                for result in carried_rejections
+            ),
+        )
 
     # Commit each shard branch, then merge them into one integration worktree.
     for result in results:
@@ -1138,6 +1159,11 @@ def run_shards(
                 report_shards(ctx, repo, results, None, "merge_failed", base_sha)
                 return 1
     snapshot_worktree(integration_ctx, "08-merged")
+
+    if config["commands"].get("integrator"):
+        update_state(ctx, "running", "integrator")
+        run_stage("integrator", integration_ctx, config, required=False)
+        snapshot_worktree(integration_ctx, "09-integrated")
 
     tests_ok = run_tests_with_fixes(integration_ctx, config)
     if not tests_ok:
@@ -1300,6 +1326,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "judge_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-judge.md")),
         "splitter_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-splitter.md")),
         "merge_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-merge-fixer.md")),
+        "integrator_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-integrator.md")),
         "fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-fixer.md")),
         "reviewer_prompt": shlex.quote(str(ctx.repo / "prompts" / "claude-reviewer.md")),
         "review_fixer_prompt": shlex.quote(str(ctx.repo / "prompts" / "codex-review-fixer.md")),
@@ -1813,6 +1840,7 @@ def stage_alias(stage: str) -> str:
         "shard": "implementer",
         "merge": "tester",
         "merge_fixer": "tester",
+        "integrator": "tester",
         "commit": "done",
         "pr": "done",
     }

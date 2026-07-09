@@ -177,13 +177,17 @@ Shard mode is the complement of arena mode: instead of N competing versions of
 the same task, Claude Splitter divides the task into up to N independent
 shards that must touch disjoint files (`prompts/claude-splitter.md`). Each
 shard runs the full pipeline in its own worktree in parallel (with `--fast`,
-since the shard spec is already precise). When every shard is approved,
+since the shard spec is already precise). After every shard is test-green,
 FullAgent commits each shard branch, merges them into a fresh integration
-worktree, resolves conflicts with Codex Merge Fixer if needed, re-runs the
-test suite on the combined result, and requests one final integration review.
-The result lands on a `codex/<run-id>-integrated` branch.
+worktree, resolves conflicts with Codex Merge Fixer if needed, and runs Codex
+Integrator to replace deliberate cross-shard stubs with real imports,
+registrations, and shared contracts. It then re-runs the test suite on the
+combined result and requests one final integration review. A shard whose
+individual review was rejected is carried into this integrated gate; failed,
+test-failed, or interrupted shards still stop the run. The result lands on a
+`codex/<run-id>-integrated` branch.
 
-Failure statuses: `shards_failed` (a shard did not get approved),
+Failure statuses: `shards_failed` (a shard failed tests, failed, or was interrupted),
 `merge_failed` (conflicts could not be resolved). Shard worktrees are cleaned
 up automatically after a successful integration.
 
