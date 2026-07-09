@@ -34,7 +34,7 @@ DEFAULT_CONFIG = {
     "max_question_rounds": 4,
     "default_timeout_seconds": 1800,
     "stage_timeouts": {},
-    "approval_pattern": "(?i)\\b(APPROVED|승인)\\b",
+    "approval_pattern": "(?im)^\\s*APPROVED\\s*$",
     "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
     "commands": {
         "skill_detector": "",
@@ -177,6 +177,8 @@ def main() -> int:
 
     update_state(ctx, "running", "worktree")
     create_worktree(ctx)
+    if not verify_worktree_writable(ctx):
+        return finish(ctx, "worktree_not_writable", config, args)
 
     status = "failed"
     try:
@@ -191,11 +193,13 @@ def main() -> int:
 
         update_state(ctx, "running", "planner")
         run_stage("planner", ctx, config, required=True)
+        require_nonempty_artifact(ctx.plan_file, "planner")
         capture_artifact_message(ctx, "planner", config, ctx.plan_file)
         snapshot_worktree(ctx, "03-plan")
 
         update_state(ctx, "running", "architect")
         run_stage("architect", ctx, config, required=True)
+        require_nonempty_artifact(ctx.architecture_file, "architect")
         capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
         snapshot_worktree(ctx, "04-architecture")
 
@@ -206,11 +210,17 @@ def main() -> int:
 
         update_state(ctx, "running", "implementer")
         run_stage_with_answers("implementer", ctx, config, required=True)
+        if not verify_meaningful_implementation(ctx):
+            return finish(ctx, "implementation_missing", config, args)
         snapshot_worktree(ctx, "04-implement")
 
         tests_ok = run_tests_with_fixes(ctx, config)
         if not tests_ok:
-            status = "tests_failed"
+            status = (
+                "tests_missing"
+                if read_state_value(ctx, "test_failure_kind", "") == "missing"
+                else "tests_failed"
+            )
             return finish(ctx, status, config, args)
         snapshot_worktree(ctx, "05-green")
 
@@ -221,7 +231,10 @@ def main() -> int:
 
         if args.commit:
             update_state(ctx, "running", "commit")
+            before_commit = git_head(ctx.worktree)
             run_stage("commit", ctx, config, required=True)
+            if git_head(ctx.worktree) == before_commit:
+                raise RuntimeError("commit command succeeded without creating a commit")
             snapshot_worktree(ctx, "07-commit")
         if args.pr:
             update_state(ctx, "running", "pr")
@@ -642,6 +655,94 @@ def create_worktree(ctx: RunContext) -> None:
     )
 
 
+def verify_worktree_writable(ctx: RunContext) -> bool:
+    probe = ctx.worktree / ".fullagent-write-probe"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError as exc:
+        add_message(ctx, "worktree", "FullAgent", "Worktree Not Writable", str(exc))
+        return False
+
+
+def require_nonempty_artifact(path: Path, stage: str) -> None:
+    if not path.exists() or not path.read_text(encoding="utf-8", errors="replace").strip():
+        raise RuntimeError(f"{stage} completed without producing {path.name}")
+
+
+def changed_files(ctx: RunContext, base: str = "HEAD") -> list[str]:
+    result = subprocess.run(
+        ["git", "diff", "--name-only", base],
+        cwd=ctx.worktree,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def git_head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    ).stdout.strip()
+
+
+def verify_meaningful_implementation(ctx: RunContext, base: str = "HEAD") -> bool:
+    subprocess.run(
+        ["git", "add", "-A", "-N"],
+        cwd=ctx.worktree,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    files = changed_files(ctx, base)
+    ignored = {
+        "architecture.md", "plan.md", "task.md", "report.md", "review.md",
+        "conversation.md", "questions.md", "answers.md",
+    }
+    source_suffixes = {
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt",
+        ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".html",
+        ".css", ".scss", ".vue", ".svelte",
+    }
+    product_sources = [
+        name for name in files
+        if Path(name).name not in ignored
+        and Path(name).suffix.lower() in source_suffixes
+        and "test" not in Path(name).name.lower()
+        and "tests" not in Path(name).parts
+    ]
+    if product_sources:
+        update_state(ctx, "running", "implementer", {"implementation_files": product_sources})
+        return True
+    add_message(
+        ctx, "implementer", "FullAgent", "Implementation Missing",
+        "No meaningful product source changes were found.\n\n"
+        + ("\n".join(f"- {name}" for name in files) or "(empty diff)"),
+    )
+    return False
+
+
+def verify_integration_complete(ctx: RunContext) -> bool:
+    conflict = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
+    for path in ctx.worktree.rglob("*"):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if conflict.search(text) or "TODO(integration)" in text:
+            add_message(
+                ctx, "integrator", "FullAgent", "Integration Incomplete",
+                f"Unresolved integration seam: `{path.relative_to(ctx.worktree)}`",
+            )
+            return False
+    return True
+
+
 def extract_questions(text: str, config: dict[str, Any]) -> list[str]:
     pattern = config.get("question_pattern", DEFAULT_CONFIG["question_pattern"])
     return [question.strip() for question in re.findall(pattern, text)]
@@ -766,6 +867,13 @@ def run_tests_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
                 tester.stdout or "Test command completed successfully.",
             )
             return True
+        if tester.returncode == 2 and "FULLAGENT_TESTS_MISSING" in tester.stderr:
+            update_state(ctx, "running", "tester", {"test_failure_kind": "missing"})
+            add_message(
+                ctx, "tester", role_name(config, "tester"), "Tests Missing",
+                tester.stderr,
+            )
+            return False
         if attempt == max_attempts:
             add_message(
                 ctx,
@@ -1370,6 +1478,12 @@ def run_shards(
             "integrator", integration_ctx, config, required=False
         )
         snapshot_worktree(integration_ctx, "09-integrated")
+    if not verify_meaningful_implementation(integration_ctx, base_sha):
+        report_shards(ctx, repo, results, integrated_branch, "implementation_missing", base_sha)
+        return 1
+    if not verify_integration_complete(integration_ctx):
+        report_shards(ctx, repo, results, integrated_branch, "integration_failed", base_sha)
+        return 1
 
     tests_ok = run_tests_with_fixes(integration_ctx, config)
     if not tests_ok:

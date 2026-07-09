@@ -76,7 +76,11 @@ ALIAS = {
     "pr": "done",
 }
 
-FAILED_STATUSES = {"failed", "tests_failed", "review_rejected", "interrupted", "shards_failed", "merge_failed"}
+FAILED_STATUSES = {
+    "failed", "worktree_not_writable", "implementation_missing", "tests_missing",
+    "tests_failed", "review_rejected", "integration_failed", "interrupted",
+    "shards_failed", "merge_failed",
+}
 STALE_AFTER_SECONDS = 20 * 60
 
 
@@ -664,6 +668,8 @@ const STATUS_LABEL = {
   running: "진행 중", approved: "승인", failed: "실패", tests_failed: "테스트 실패",
   review_rejected: "리뷰 거절", interrupted: "중단", created: "생성됨", dry_run_ready: "드라이런",
   needs_input: "입력 필요", shards_failed: "샤드 실패", merge_failed: "머지 실패",
+  worktree_not_writable: "워크트리 쓰기 실패", implementation_missing: "구현 없음",
+  tests_missing: "테스트 없음", integration_failed: "통합 실패",
 };
 const AGENT_LABEL = { working: "작업 중", waiting: "대기", done: "이번 런 완료", idle: "유휴", asking: "질문 대기 중" };
 const STAGE_LABEL = {
@@ -678,7 +684,8 @@ const STAGE_LABEL = {
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const badgeClass = (run) =>
   run.status === "running" ? "running" : run.status === "approved" ? "approved" :
-  ["failed","tests_failed","review_rejected","interrupted"].includes(run.status) ? "failed" : "neutral";
+  ["failed","worktree_not_writable","implementation_missing","tests_missing",
+   "tests_failed","review_rejected","integration_failed","interrupted"].includes(run.status) ? "failed" : "neutral";
 const relTime = (iso) => {
   if (!iso) return "";
   const s = (Date.now() - new Date(iso).getTime()) / 1000;

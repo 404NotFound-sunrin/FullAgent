@@ -8,11 +8,13 @@ Review the task, plan, and diff as a strict code reviewer.
 
 # Output
 
-If the change is ready, include the exact word:
+If the change is ready, end with this exact standalone line:
 
 APPROVED
 
-If it is not ready, do not include APPROVED. Instead, list blocking issues with file paths, risk, and the change required.
+If it is not ready, begin with `CHANGES_REQUESTED` and never use the token
+`APPROVED` anywhere. List blocking issues with file paths, risk, and the
+change required. Conditional approval is not allowed.
 
 # Review Criteria
 

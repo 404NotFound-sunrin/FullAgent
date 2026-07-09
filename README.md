@@ -38,6 +38,12 @@ can repeat up to `max_question_rounds`; unresolved questions fail the run
 instead of allowing an agent to guess. Later agents receive the accumulated
 conversation so decisions remain consistent across the run.
 
+FullAgent fails closed after every important stage. Product worktrees must be
+writable, Implementer must produce meaningful source changes, at least one
+discovered test suite must execute, and Reviewer approval must contain an exact
+standalone `APPROVED` line. Empty implementations, missing tests, negative
+review wording, and unresolved integration seams cannot become approved runs.
+
 ## Setup
 
 Create the first FullAgent commit before running the workflow.
