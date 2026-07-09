@@ -8,10 +8,11 @@ separate Git repository.
 1. Brainstorm the real objective
 2. Create an isolated git worktree
 3. Plan the implementation
-4. Execute the plan
-5. Run TDD-style tests and fixer loops
-6. Request code review
-7. Finish the branch, report, and optionally commit or PR
+4. Design project modules, boundaries, and directory ownership
+5. Execute the plan
+6. Run TDD-style tests and fixer loops
+7. Request code and modularity review
+8. Finish the branch, report, and optionally commit or PR
 
 It treats Claude and Codex as separate collaborators working through the same
 run directory and git worktree:
@@ -19,6 +20,8 @@ run directory and git worktree:
 - FullAgent Skill Detector classifies the task
 - Claude Brainstormer turns vague input into assumptions and direction
 - Claude Planner writes `plan.md`
+- Claude Architect writes `architecture.md` with the directory tree, module
+  ownership, public APIs, dependency direction, composition root, and tests
 - Codex Test Writer creates focused tests before implementation when possible
 - Codex Implementer edits code in the worktree
 - Claude Answerer resolves `QUESTION:` lines raised by Codex mid-stage
@@ -102,6 +105,7 @@ Each run writes artifacts under `runs/<run-id>/`:
 - `task.md`
 - `brainstorm.md`
 - `plan.md`
+- `architecture.md`
 - `test-plan.md`
 - `state.json`
 - `index.html`

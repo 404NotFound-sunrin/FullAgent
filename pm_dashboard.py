@@ -32,6 +32,7 @@ AGENTS = [
     {"stage": "skill_detector", "name": "Skill Detector", "owner": "FullAgent", "desc": "작업 유형 분류"},
     {"stage": "brainstormer", "name": "Brainstormer", "owner": "Claude", "desc": "가정·방향 정리"},
     {"stage": "planner", "name": "Planner", "owner": "Claude", "desc": "plan.md 작성"},
+    {"stage": "architect", "name": "Architect", "owner": "Claude", "desc": "모듈 구조·경계 설계"},
     {"stage": "test_writer", "name": "Test Writer", "owner": "Codex", "desc": "테스트 먼저 작성"},
     {"stage": "implementer", "name": "Implementer", "owner": "Codex", "desc": "워크트리에서 구현"},
     {"stage": "answerer", "name": "Answerer", "owner": "Claude", "desc": "팀원 질문 답변"},
@@ -66,6 +67,7 @@ ALIAS = {
     "arena": "implementer",
     "judge": "reviewer",
     "splitter": "planner",
+    "architect": "planner",
     "shard": "implementer",
     "merge": "tester",
     "merge_fixer": "tester",
@@ -110,6 +112,7 @@ ARTIFACT_FILES = [
     ("task.md", "태스크"),
     ("brainstorm.md", "브레인스톰"),
     ("plan.md", "계획"),
+    ("architecture.md", "모듈 아키텍처"),
     ("test-plan.md", "테스트 플랜"),
     ("questions.md", "질문"),
     ("answers.md", "답변"),
@@ -123,6 +126,7 @@ ARTIFACT_FILES = [
 AGENT_ARTIFACTS = {
     "brainstormer": ["brainstorm.md"],
     "planner": ["plan.md"],
+    "architect": ["architecture.md"],
     "test_writer": ["test-plan.md"],
     "implementer": ["diff.patch", "questions.md"],
     "answerer": ["answers.md"],
@@ -663,7 +667,7 @@ const STATUS_LABEL = {
 const AGENT_LABEL = { working: "작업 중", waiting: "대기", done: "이번 런 완료", idle: "유휴", asking: "질문 대기 중" };
 const STAGE_LABEL = {
   task: "태스크", skill_detector: "스킬 감지", worktree: "워크트리", brainstormer: "브레인스토밍",
-  planner: "계획", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
+  planner: "계획", architect: "모듈 설계", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
   fixer: "수리", diff: "diff 생성", reviewer: "리뷰", review_fixer: "리뷰 반영",
   arena: "아레나 병렬 실행", judge: "심사",
   splitter: "샤드 분할", shard: "샤드 병렬 실행", merge: "통합 머지", merge_fixer: "충돌 해결",

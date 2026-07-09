@@ -80,6 +80,19 @@ def test_run_context_separates_reports_from_product_worktrees(tmp_path: Path) ->
     state = json.loads(ctx.state_file.read_text())
 
     assert ctx.run_dir == control / "runs" / "run-123"
+    assert ctx.architecture_file == control / "runs" / "run-123" / "architecture.md"
     assert ctx.worktree == tmp_path / "worktrees" / "demo" / "run-123"
     assert state["control_repo"] == str(control)
     assert state["target_repo"] == str(target)
+    assert state["architecture_file"] == str(ctx.architecture_file)
+
+
+def test_modularity_prompts_block_single_file_nontrivial_apps() -> None:
+    root = Path(__file__).resolve().parents[1]
+    implementer = (root / "prompts" / "codex-implementer.md").read_text()
+    reviewer = (root / "prompts" / "claude-reviewer.md").read_text()
+    architect = (root / "prompts" / "claude-architect.md").read_text()
+
+    assert "do not collapse routes, business logic" in implementer
+    assert "reject an implementation that puts the" in reviewer
+    assert "entrypoint/composition file separate" in architect

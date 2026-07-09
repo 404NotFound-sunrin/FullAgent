@@ -21,6 +21,13 @@ Who is the demo for?
 - [ ] Demo data or seed state exists
 - [ ] No obvious secrets or unrelated changes
 
+## Architecture Constraints
+
+- Product capabilities that should become separate modules:
+- Required public APIs or contracts between modules:
+- Technology or directory conventions to preserve:
+- Data ownership and persistence boundaries:
+
 ## Non-Goals
 
 - Things we explicitly will not build tonight

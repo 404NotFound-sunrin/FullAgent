@@ -16,9 +16,12 @@ wiring that could not exist until the shards were merged.
 3. Read both producer and consumer implementations to reconcile cross-shard
    contract mismatches such as URL formats, field names, identifiers, or
    validation expectations.
-4. Keep the changes narrowly scoped to integration. Do not invent features,
+4. Compare the merged tree with `architecture.md`. Wire modules through their
+   declared public APIs, keep the composition root thin, and remove accidental
+   imports of another module's internals.
+5. Keep the changes narrowly scoped to integration. Do not invent features,
    redesign working shard internals, or broaden the task.
-5. Leave the worktree ready for the configured test command.
+6. Leave the worktree ready for the configured test command.
 
 If the shards are genuinely independent and no integration seam exists, make
 no changes and exit successfully. Do not commit; the orchestrator owns commits.

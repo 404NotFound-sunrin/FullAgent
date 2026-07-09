@@ -23,3 +23,6 @@ Write a concise Markdown plan with these sections:
 - Prefer the smallest coherent implementation.
 - Call out ambiguity as an assumption instead of blocking.
 - Make the plan actionable enough that an implementer can execute without more questions.
+- Identify distinct product capabilities and responsibilities for the Architect
+  to turn into module boundaries. Do not funnel an entire non-trivial product
+  into one application file.

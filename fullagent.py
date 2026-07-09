@@ -40,6 +40,7 @@ DEFAULT_CONFIG = {
         "skill_detector": "",
         "brainstormer": "",
         "planner": "",
+        "architect": "",
         "test_writer": "",
         "implementer": "",
         "answerer": "",
@@ -63,6 +64,7 @@ DEFAULT_CONFIG = {
         "skill_detector": "FullAgent Skill Detector",
         "brainstormer": "Claude Brainstormer",
         "planner": "Claude Planner",
+        "architect": "Claude Architect",
         "test_writer": "Codex Test Writer",
         "implementer": "Codex Implementer",
         "answerer": "Claude Answerer",
@@ -104,6 +106,7 @@ class RunContext:
     task_file: Path
     brainstorm_file: Path
     plan_file: Path
+    architecture_file: Path
     test_plan_file: Path
     diff_file: Path
     review_file: Path
@@ -190,6 +193,11 @@ def main() -> int:
         run_stage("planner", ctx, config, required=True)
         capture_artifact_message(ctx, "planner", config, ctx.plan_file)
         snapshot_worktree(ctx, "03-plan")
+
+        update_state(ctx, "running", "architect")
+        run_stage("architect", ctx, config, required=True)
+        capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
+        snapshot_worktree(ctx, "04-architecture")
 
         update_state(ctx, "running", "test_writer")
         run_stage_with_answers("test_writer", ctx, config, required=False)
@@ -379,6 +387,7 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         "skill-detector.md",
         "claude-brainstormer.md",
         "claude-planner.md",
+        "claude-architect.md",
         "codex-test-writer.md",
         "codex-implementer.md",
         "claude-answerer.md",
@@ -452,7 +461,15 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
 
 
 def required_stages(args: argparse.Namespace) -> list[str]:
-    stages = ["planner", "implementer", "tester", "fixer", "reviewer", "review_fixer"]
+    stages = [
+        "planner",
+        "architect",
+        "implementer",
+        "tester",
+        "fixer",
+        "reviewer",
+        "review_fixer",
+    ]
     if getattr(args, "commit", False):
         stages.append("commit")
     if getattr(args, "pr", False):
@@ -798,6 +815,7 @@ def finish(
         f"- Task: `{ctx.task_file}`",
         f"- Brainstorm: `{ctx.brainstorm_file}`",
         f"- Plan: `{ctx.plan_file}`",
+        f"- Architecture: `{ctx.architecture_file}`",
         f"- Test plan: `{ctx.test_plan_file}`",
         f"- Diff: `{ctx.diff_file}`",
         f"- Review: `{ctx.review_file}`",
@@ -902,6 +920,7 @@ def build_run_context(
         task_file=run_dir / "task.md",
         brainstorm_file=run_dir / "brainstorm.md",
         plan_file=run_dir / "plan.md",
+        architecture_file=run_dir / "architecture.md",
         test_plan_file=run_dir / "test-plan.md",
         diff_file=run_dir / "diff.patch",
         review_file=run_dir / "review.md",
@@ -1137,8 +1156,13 @@ def run_shards(
     write_task(
         ctx,
         f"{task}\n\n# Shard Constraint\n\n최대 {args.shards}개의 독립 조각으로 분할하라. "
-        "각 조각은 서로 다른 파일만 수정해야 하며, 조각 간 순서 의존이 없어야 한다.",
+        "각 조각은 architecture.md의 서로 다른 모듈을 소유하고 서로 다른 파일만 수정해야 하며, "
+        "조각 간 순서 의존이 없어야 한다.",
     )
+
+    update_state(ctx, "running", "architect")
+    run_stage("architect", ctx, config, required=True)
+    capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
 
     update_state(ctx, "running", "splitter")
     run_stage("splitter", ctx, config, required=True)
@@ -1162,8 +1186,13 @@ def run_shards(
     child_ids = [f"{shard_run_id}-s{index + 1}" for index in range(len(shards))]
     update_state(ctx, "running", "shard", {"shard_children": child_ids})
     for index, (cid, shard) in enumerate(zip(child_ids, shards), start=1):
+        architecture = ctx.architecture_file.read_text(
+            encoding="utf-8", errors="replace"
+        )
         shard_task = (
-            f"{shard['body']}\n\n# 전체 목표 (참고용, 다른 조각은 구현하지 말 것)\n\n{args.task}"
+            f"{shard['body']}\n\n# 전체 목표 (참고용, 다른 조각은 구현하지 말 것)\n\n"
+            f"{args.task}\n\n# Shared Architecture Contract\n\n{architecture}\n\n"
+            "Preserve this architecture and implement only the module assigned to this shard."
         )
         command = [
             sys.executable,
@@ -1413,6 +1442,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "task_file": shlex.quote(str(ctx.task_file)),
         "brainstorm_file": shlex.quote(str(ctx.brainstorm_file)),
         "plan_file": shlex.quote(str(ctx.plan_file)),
+        "architecture_file": shlex.quote(str(ctx.architecture_file)),
         "test_plan_file": shlex.quote(str(ctx.test_plan_file)),
         "diff_file": shlex.quote(str(ctx.diff_file)),
         "review_file": shlex.quote(str(ctx.review_file)),
@@ -1425,6 +1455,7 @@ def template_values(ctx: RunContext) -> dict[str, str]:
         "skill_detector_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "skill-detector.md")),
         "brainstormer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-brainstormer.md")),
         "planner_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-planner.md")),
+        "architect_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-architect.md")),
         "test_writer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-test-writer.md")),
         "implementer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-implementer.md")),
         "answerer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-answerer.md")),
@@ -1537,6 +1568,7 @@ def update_state(
         "task_file": str(ctx.task_file),
         "brainstorm_file": str(ctx.brainstorm_file),
         "plan_file": str(ctx.plan_file),
+        "architecture_file": str(ctx.architecture_file),
         "test_plan_file": str(ctx.test_plan_file),
         "diff_file": str(ctx.diff_file),
         "review_file": str(ctx.review_file),
@@ -1881,6 +1913,7 @@ def render_dashboard(
         <p><a href="task.md">task.md</a></p>
         <p><a href="brainstorm.md">brainstorm.md</a></p>
         <p><a href="plan.md">plan.md</a></p>
+        <p><a href="architecture.md">architecture.md</a></p>
         <p><a href="test-plan.md">test-plan.md</a></p>
         <p><a href="diff.patch">diff.patch</a></p>
         <p><a href="review.md">review.md</a></p>
@@ -1944,6 +1977,7 @@ def stage_alias(stage: str) -> str:
         "arena": "implementer",
         "judge": "reviewer",
         "splitter": "planner",
+        "architect": "planner",
         "shard": "implementer",
         "merge": "tester",
         "merge_fixer": "tester",

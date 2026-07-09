@@ -12,6 +12,8 @@ Create or update tests before implementation when the repository has a reasonabl
 - Add focused failing tests that describe the requested behavior.
 - If no suitable test framework exists, write `test-plan.md` guidance through the command wrapper and avoid inventing a large test setup.
 - Keep changes small and tied to the plan.
+- Follow `architecture.md`: mirror domain/module boundaries in tests and add
+  contract or integration coverage where two modules meet.
 - Do not commit.
 
 # Asking Questions
