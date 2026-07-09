@@ -628,7 +628,7 @@ def is_placeholder_task(raw_task: str) -> bool:
 
 
 def make_run_id(title: str) -> str:
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     slug = re.sub(r"[^A-Za-z0-9가-힣-]+", "-", title).strip("-").lower()
     return f"{stamp}-{slug[:48] or 'task'}"
 
@@ -1337,6 +1337,7 @@ def run_shards(
 
     update_state(ctx, "running", "architect")
     run_stage("architect", ctx, config, required=True)
+    require_nonempty_artifact(ctx.architecture_file, "architect")
     capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
 
     update_state(ctx, "running", "splitter")
@@ -1401,7 +1402,7 @@ def run_shards(
 
     failed = [
         r for r in results
-        if r["status"] in {"failed", "tests_failed", "interrupted"}
+        if r["status"] not in {"approved", "review_rejected"}
     ]
     if failed:
         report_shards(ctx, repo, results, None, "shards_failed", base_sha)
@@ -1767,6 +1768,7 @@ def update_state(
         "dashboard_file": str(ctx.dashboard_file),
         "snapshots_dir": str(ctx.snapshots_dir),
         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "orchestrator_pid": os.getpid(),
     }
     if ctx.state_file.exists():
         previous = json.loads(ctx.state_file.read_text(encoding="utf-8"))

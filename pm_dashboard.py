@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -243,6 +244,14 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
         index = pipeline_index(stage)
         updated_at = state.get("updated_at", "")
         stale = False
+        pid = int(state.get("orchestrator_pid", 0) or 0)
+        process_alive = False
+        if pid:
+            try:
+                os.kill(pid, 0)
+                process_alive = True
+            except (OSError, ProcessLookupError):
+                pass
         if status == "running" and updated_at:
             # Shard/arena parents idle while waiting on children; judge staleness
             # by the freshest child instead of the parent's own timestamp.
@@ -285,6 +294,8 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
                 "diff_bytes": diff_bytes,
                 "files_changed": files_changed,
                 "stale": stale,
+                "orphaned": status == "running" and pid > 0 and not process_alive,
+                "orchestrator_pid": pid,
                 "current_stage": stage,
                 "branch": state.get("branch", ""),
                 "updated_at": updated_at,
@@ -730,6 +741,7 @@ function render(data) {
           <div class="sub">${esc(r.run_id)} · ${esc(r.branch)} · ${relTime(r.updated_at)} 갱신</div></div>
         <div>
           ${r.stale ? '<span class="badge stale">지연 의심</span> ' : ""}
+          ${r.orphaned ? '<span class="badge failed">프로세스 종료</span> ' : ""}
           <span class="badge ${badgeClass(r)}">${STATUS_LABEL[r.status] || esc(r.status)}</span>
         </div>
       </div>
@@ -983,13 +995,15 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("overnight"):
         command.append("--overnight")
     log = open(inbox / "launch.log", "wb")
-    subprocess.Popen(
+    process = subprocess.Popen(
         command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
     )
+    log.close()
     return {
         "ok": True,
         "message": f"런 시작됨 ({'기본' if mode == 'default' else mode}). 몇 초 뒤 현황 탭에 나타납니다.",
         "inbox": str(inbox),
+        "pid": process.pid,
     }
 
 
