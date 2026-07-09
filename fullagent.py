@@ -866,7 +866,7 @@ def run_arena(
             command.extend(["--design", args.design])
         log = open(ctx.run_dir / f"candidate-{index + 1}.log", "wb")
         children.append(
-            (cid, subprocess.Popen(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
         )
         # Stagger launches so concurrent `git worktree add` calls don't race.
         time.sleep(2)
@@ -1071,7 +1071,7 @@ def run_shards(
         ]
         log = open(ctx.run_dir / f"shard-{index}.log", "wb")
         children.append(
-            (cid, shard, subprocess.Popen(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT), log)
+            (cid, shard, subprocess.Popen(command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), log)
         )
         time.sleep(2)
 
@@ -1219,6 +1219,7 @@ def run_stage(
         cwd=stage_cwd(ctx),
         shell=True,
         text=True,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,

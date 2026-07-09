@@ -233,8 +233,22 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
         updated_at = state.get("updated_at", "")
         stale = False
         if status == "running" and updated_at:
+            # Shard/arena parents idle while waiting on children; judge staleness
+            # by the freshest child instead of the parent's own timestamp.
+            freshest = updated_at
+            if stage in ("shard", "arena"):
+                children = state.get("shard_children", []) + state.get("arena_children", [])
+                for child_id in children:
+                    child_file = runs_dir / child_id / "state.json"
+                    try:
+                        child_updated = json.loads(
+                            child_file.read_text(encoding="utf-8")
+                        ).get("updated_at", "")
+                        freshest = max(freshest, child_updated)
+                    except (OSError, json.JSONDecodeError):
+                        continue
             try:
-                updated = dt.datetime.fromisoformat(updated_at)
+                updated = dt.datetime.fromisoformat(freshest)
                 stale = (dt.datetime.now() - updated).total_seconds() > STALE_AFTER_SECONDS
             except ValueError:
                 pass
@@ -941,7 +955,7 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
         command.append("--overnight")
     log = open(inbox / "launch.log", "wb")
     subprocess.Popen(
-        command, cwd=repo, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
     )
     return {
         "ok": True,
