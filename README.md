@@ -2,62 +2,206 @@
 
 > Obsidian navigation: [FullAgent Knowledge Map](DOCUMENTATION.md)
 
-FullAgent is a local Claude + Codex collaboration orchestrator. The FullAgent
-repository is only the control plane; generated products always live in a
-separate Git repository.
+FullAgent는 Claude와 Codex를 역할별로 조합해 요구사항 분석부터 구현,
+테스트, 브라우저 검증, 독립 리뷰까지 자동으로 수행하는 로컬 개발
+오케스트레이터입니다. 단순히 코드를 생성하는 도구가 아니라, 고급 개발팀이
+사용하는 **계획 → 구현 → 검증 → 리뷰 → 수정**의 반복 구조를 자동화합니다.
 
-0. Start and detect useful skill tags
-1. Brainstorm the real objective
-2. Create an isolated git worktree
-3. Plan the implementation
-4. Design project modules, boundaries, and directory ownership
-5. Inject Codex quality context into the product `AGENTS.md`
-6. Execute the plan
-7. Run TDD-style tests and bounded root-cause fixer loops
-8. Run lint, typecheck, production-build, and static safety gates
-9. Enter a closed acceptance loop: refresh browser evidence, run independent
-   Codex review, request Claude's decision, repair every blocking source, and
-   re-run all affected gates against the new revision
-10. Finish the branch with explicit blockers or approval, then optionally commit or PR
+핵심 원칙은 하나입니다.
 
-It treats Claude and Codex as separate collaborators working through the same
-run directory and git worktree:
+> 에이전트가 “완료했다”고 말하는 것은 증거가 아니다. 같은 리비전의 테스트,
+> 정적 검사, 브라우저 증거, 독립 리뷰가 모두 통과해야 완료다.
 
-- FullAgent Skill Detector classifies the task
-- Claude Brainstormer turns vague input into assumptions and direction
-- Claude Planner writes `plan.md`
-- Claude Architect writes `architecture.md` with the directory tree, module
-  ownership, public APIs, dependency direction, composition root, and tests
-- Codex Test Writer creates focused tests before implementation when possible
-- Codex Implementer edits code in the worktree
-- Claude Answerer resolves `QUESTION:` lines raised by Codex mid-stage
-- FullAgent writes a managed Codex quality block into product `AGENTS.md`
-- Test Runner executes the configured test command
-- Codex Fixer repairs failing tests until the retry limit is reached
-- Codex Independent Reviewer audits the final diff without editing it
-- Claude Reviewer approves or blocks the diff
-- FullAgent records state, messages, logs, autosave snapshots, diff, review, and a dashboard
+## 왜 필요한가
 
-Codex may pause with `QUESTION: ...` during test writing, implementation,
-test fixing, review fixing, merge conflict resolution, or shard integration.
-FullAgent sends the question to Claude Answerer, appends both sides to
-`conversation.md`, and re-runs the same Codex stage with the decision. This
-can repeat up to `max_question_rounds`; unresolved questions fail the run
-instead of allowing an agent to guess. Later agents receive the accumulated
-conversation so decisions remain consistent across the run.
+일반적인 단일 에이전트 코딩은 빠르지만 다음 문제가 생기기 쉽습니다.
 
-FullAgent fails closed after every important stage. Product worktrees must be
-writable, Implementer must produce meaningful source changes, at least one
-discovered test suite must execute, and Reviewer approval must contain an exact
-standalone `APPROVED` line. Empty implementations, missing tests, negative
-review wording, and unresolved integration seams cannot become approved runs.
-Transient CLI/network/time-out failures are retried with bounded backoff. A
-normal product, test, or review failure is never disguised as infrastructure
-and is sent through the appropriate repair loop instead.
+- 모호한 요구사항을 임의로 해석하고 곧바로 구현합니다.
+- 코드가 존재한다는 이유만으로 작업을 완료했다고 판단합니다.
+- 테스트·빌드·화면 검증 결과가 서로 다른 소스 리비전을 가리킬 수 있습니다.
+- 한 에이전트가 구현과 자기 검토를 모두 맡아 결함을 놓칩니다.
+- 실패 후 어느 단계에서 무엇이 잘못됐는지 추적하기 어렵습니다.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for state transitions and evidence
-ownership, and [OPERATIONS.md](OPERATIONS.md) for preflight, failure diagnosis,
-and overnight-run recovery.
+FullAgent는 역할을 분리하고 각 단계의 산출물을 파일로 남기며, 실패한 단계는
+제한된 횟수 안에서 원인 기반으로 복구합니다. 복구하지 못하면 성공으로
+포장하지 않고 재현 가능한 차단 사유를 보고합니다.
+
+## 전체 아키텍처 한눈에 보기
+
+```mermaid
+flowchart LR
+    U["사용자 요구사항<br/>brief · design · task"] --> C
+
+    subgraph C["FullAgent Control Plane"]
+        D["요구사항 탐색"] --> P["계획 수립"]
+        P --> A["아키텍처 설계"]
+        A --> T["테스트 설계"]
+        T --> I["구현"]
+        I --> G["결정적 품질 게이트"]
+        G --> R["승인 루프"]
+        R --> O["보고서 · 대시보드"]
+    end
+
+    subgraph E["실행 역할"]
+        CL["Claude<br/>분석 · 계획 · 최종 판단"]
+        CX["Codex<br/>테스트 · 구현 · 수정"]
+        DT["Deterministic Tools<br/>test · lint · typecheck · build"]
+        BR["Browser Auditor<br/>desktop · mobile · a11y"]
+    end
+
+    subgraph W["Product Plane — 격리된 Git Worktree"]
+        SRC["제품 소스"]
+        TEST["제품 테스트"]
+        CFG["제품 설정"]
+    end
+
+    C <--> E
+    I --> W
+    W --> G
+    E --> W
+```
+
+FullAgent 자체는 **Control Plane**입니다. 제품 코드를 직접 소유하지 않고,
+별도의 제품 Git 저장소와 실행별 worktree를 관리합니다. 따라서 오케스트레이터
+개선과 제품 변경 이력이 섞이지 않으며, 병렬 실행도 서로의 파일을 오염시키지
+않습니다.
+
+```mermaid
+flowchart TB
+    ROOT["vibecodingArchitecture/"]
+    ROOT --> FA["FullAgent/<br/>오케스트레이터 · 프롬프트 · 품질 정책"]
+    ROOT --> PR["projects/my-product/<br/>제품의 기준 Git 저장소"]
+    ROOT --> WT["worktrees/my-product/run-id/<br/>실행별 격리 작업 공간"]
+    FA --> RUN["runs/run-id/<br/>로그 · 증거 · 보고서 · 스냅샷"]
+    PR -->|"git worktree"| WT
+    WT -->|"선택적으로 commit / PR"| PR
+```
+
+## 한 번의 실행이 진행되는 과정
+
+```mermaid
+flowchart TD
+    S(["실행 시작"]) --> PRE["설정·CLI·Git 사전 검사"]
+    PRE --> DISC["Skill Detector / Brainstorm"]
+    DISC --> PLAN["plan.md 생성"]
+    PLAN --> ARCH["architecture.md 생성"]
+    ARCH --> TEST["test-plan.md 및 테스트 작성"]
+    TEST --> IMPL["격리 worktree에서 구현"]
+    IMPL --> MEAN{"의미 있는 구현인가?"}
+    MEAN -- "아니오" --> FAIL["명시적 실패 보고"]
+    MEAN -- "예" --> AUTO["테스트 · lint · typecheck · build · 안전 검사"]
+    AUTO -- "실패" --> FIX["Codex Root-cause Fixer"]
+    FIX --> AUTO
+    AUTO -- "통과" --> ACCEPT["최신 리비전 승인 루프"]
+    ACCEPT --> VIS["브라우저 시각 검증"]
+    VIS --> CR["독립 Codex 리뷰"]
+    CR --> HR["Claude 최종 리뷰"]
+    HR --> OK{"모든 증거가 통과했는가?"}
+    OK -- "아니오" --> RF["Review Fixer"]
+    RF --> AUTO
+    OK -- "예" --> DONE(["APPROVED · report.md"])
+```
+
+각 단계의 책임과 대표 산출물은 다음과 같습니다.
+
+| 단계 | 담당 | 핵심 책임 | 대표 산출물 |
+|---|---|---|---|
+| 요구사항 탐색 | Skill Detector, Claude Brainstormer | 목표·제약·가정 명료화 | `task.md`, `brainstorm.md` |
+| 계획 | Claude Planner | 사용자 여정과 구현 순서 결정 | `plan.md` |
+| 설계 | Claude Architect | 모듈 경계, 의존 방향, 공개 API 결정 | `architecture.md` |
+| 테스트 설계 | Codex Test Writer | 수용 기준을 검증 가능한 테스트로 변환 | `test-plan.md`, 제품 테스트 |
+| 구현 | Codex Implementer | 완결된 수직 기능 구현 | worktree의 제품 diff |
+| 자동 검증 | 로컬 도구 | test, lint, typecheck, build, 보안 검사 | `tester.log`, `quality_gate.log` |
+| 시각 검증 | Codex Visual Auditor | 실제 화면·상태·접근성·콘솔 검사 | `visual_report.md`, 스크린샷 |
+| 독립 검토 | Codex Reviewer | 구현자와 분리된 diff 감사 | `codex-review.md` |
+| 최종 판단 | Claude Reviewer | 요구사항과 모든 증거의 일치 여부 판단 | `review.md` |
+| 운영 보고 | FullAgent | 상태·차단 사유·복구 지점 기록 | `state.json`, `report.md`, `index.html` |
+
+## 품질을 보장하는 승인 구조
+
+승인은 에이전트 한 명의 의견이 아니라 최신 리비전에 연결된 증거의 교집합입니다.
+
+```mermaid
+flowchart LR
+    REV["Revision Fingerprint<br/>SHA-256"] --> T["Tests Passed"]
+    REV --> Q["Static Quality Passed"]
+    REV --> V["VISUAL_APPROVED"]
+    REV --> C["CODEX_REVIEW_CLEAR"]
+    T --> AND{"모두 통과"}
+    Q --> AND
+    V --> AND
+    C --> AND
+    AND --> H["Claude: APPROVED"]
+    H --> RELEASE["릴리스 가능한 결과"]
+```
+
+특히 프론트엔드 증거에는 현재 diff의 SHA-256 fingerprint가 들어갑니다. 검증
+도중 파일이 바뀌거나 수정 후 이전 스크린샷을 재사용하면 fingerprint가 달라져
+승인이 무효화됩니다. 즉, **오래된 초록불이 새로운 코드의 품질을 보증하는
+문제**를 구조적으로 차단합니다.
+
+결정적 품질 게이트는 다음 항목을 자동 탐색하거나 강제합니다.
+
+- 저장소에 존재하는 테스트 스위트 실행
+- lint, typecheck, check, integration/e2e test, production build
+- Python 소스 전체 컴파일
+- 손상된 `package.json`과 사용할 수 없는 패키지 실행기 차단
+- unresolved merge marker, `.env`, 개인키 자료 등 위험 산출물 차단
+- 빈 구현, 테스트 부재, 통합용 placeholder가 남은 결과 차단
+- UI 변경 시 desktop/mobile 화면, 상호작용, 접근성, 콘솔·네트워크 확인
+
+## 실패와 복구 모델
+
+모든 실패를 같은 방식으로 재시도하지 않습니다.
+
+```mermaid
+flowchart TD
+    F["실패 발생"] --> K{"실패 종류"}
+    K -- "네트워크 · timeout · rate limit" --> INF["Infrastructure Retry<br/>bounded backoff"]
+    K -- "test · lint · build" --> DET["Codex Fixer<br/>원인 로그와 함께 수정"]
+    K -- "화면 · 독립 리뷰 · 최종 리뷰" --> ACC["Review Fixer<br/>모든 리뷰 증거와 함께 수정"]
+    K -- "모호한 제품 결정" --> QA["Claude Answerer<br/>QUESTION / ANSWER 기록"]
+    INF --> RETRY["해당 단계 재실행"]
+    DET --> GREEN["자동 게이트 전체 재실행"]
+    ACC --> GREEN
+    QA --> RETRY
+    GREEN --> FRESH["새 fingerprint와 승인 증거 생성"]
+```
+
+- `max_stage_retries`: 일시적 인프라 장애 재시도 횟수
+- `max_fix_attempts`: 테스트·빌드·정적 분석 수정 횟수
+- `max_review_attempts`: 전체 승인 리비전 반복 횟수
+- `max_question_rounds`: 에이전트 간 명시적 의사결정 왕복 횟수
+
+한도를 소진하면 무한 반복하지 않습니다. 실패 상태, 마지막 로그, 미해결 게이트,
+worktree와 스냅샷 위치를 남겨 사람이 그대로 이어서 작업할 수 있게 합니다.
+
+## 설계상 중요한 선택
+
+### Fail closed
+
+테스트가 발견되지 않거나 브라우저 검증기를 실행할 수 없으면 “검사를 생략했으니
+성공”이 아니라 실패입니다. 정확한 단독 승인 토큰(`APPROVED`,
+`VISUAL_APPROVED`, `CODEX_REVIEW_CLEAR`)이 없으면 승인되지 않습니다.
+
+### 역할 분리
+
+Claude는 제품 방향·설계·최종 판단을, Codex는 테스트·구현·수정을 담당합니다.
+또한 구현 Codex와 독립 리뷰 Codex의 역할을 분리해 자기 검토 편향을 줄입니다.
+
+### 산출물 기반 협업
+
+에이전트의 기억에 의존하지 않고 `task.md`, `plan.md`, `architecture.md`,
+`conversation.md`를 다음 단계에 전달합니다. 중요한 결정과 증거가 파일에 남기
+때문에 실행을 사후 감사하거나 중단 지점에서 복구할 수 있습니다.
+
+### 리비전 단위 증거
+
+수정이 발생하면 영향을 받은 자동 게이트뿐 아니라 시각 검증과 독립 리뷰도 다시
+수행합니다. 이전 코드에서 받은 승인은 새 코드로 승계되지 않습니다.
+
+더 엄밀한 상태 전이와 증거 소유권은 [ARCHITECTURE.md](ARCHITECTURE.md),
+운영 전 점검과 실패 대응은 [OPERATIONS.md](OPERATIONS.md)에서 확인할 수 있습니다.
 
 ## Setup
 
