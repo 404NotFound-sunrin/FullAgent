@@ -27,8 +27,14 @@
   },
   "child_process_timeout_seconds": 14400,
   "models": {
-    "claude": {"name": "sonnet", "effort": "medium"},
-    "codex": {"name": "gpt-5.4", "effort": "high"}
+    "claude": {
+      "name": "sonnet",
+      "effort": "medium"
+    },
+    "codex": {
+      "name": "gpt-5.4",
+      "effort": "high"
+    }
   },
   "approach_hints": [
     "단순함과 가독성을 최우선으로 하라. 최소한의 코드로 요구사항을 정확히 채워라.",
@@ -43,8 +49,16 @@
     "enabled": true,
     "write_agents_md": true,
     "use_image_inputs": true,
-    "agent_skills": ["fullagent-product-quality", "frontend-design", "taste-skill", "stop-slop"],
-    "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
+    "agent_skills": [
+      "fullagent-product-quality",
+      "frontend-design",
+      "taste-skill",
+      "stop-slop"
+    ],
+    "optional_search_mcp": [
+      "WarpGrep",
+      "@morphllm/morphmcp"
+    ],
     "frontend_visual_checks": true,
     "independent_review": true
   },
@@ -57,9 +71,9 @@
     "implementer": "python3 {control_repo}/scripts/render_prompt.py PROMPT {implementer_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} FRONTEND_QUALITY {frontend_quality_reference} BACKEND_QUALITY {backend_quality_reference} RELEASE_GATES {release_gates_reference} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} TEST_PLAN {test_plan_file} AGENTS {agents_file} CONVERSATION {conversation_file} ANSWERS {answers_file} | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
     "answerer": "python3 {control_repo}/scripts/render_prompt.py PROMPT {answerer_prompt} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} CONVERSATION {conversation_file} QUESTIONS {questions_file} | claude --model {claude_model} --effort {claude_effort} --print > {answers_file}",
     "tester": "python3 {control_repo}/scripts/run_tests.py {worktree}",
-    "fixer": "(python3 {control_repo}/scripts/render_prompt.py PROMPT {fixer_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} AGENTS {agents_file} CONVERSATION {conversation_file} ANSWERS {answers_file}; printf \"\\nATTEMPT: {attempt}\\n\") | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
+    "fixer": "(python3 {control_repo}/scripts/render_prompt.py PROMPT {fixer_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} AGENTS {agents_file} CONVERSATION {conversation_file} HANDOFF {handoff_file} ANSWERS {answers_file}; printf \"\\nATTEMPT: {attempt}\\n\") | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
     "reviewer": "python3 {control_repo}/scripts/render_prompt.py PROMPT {reviewer_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} RELEASE_GATES {release_gates_reference} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} CONVERSATION {conversation_file} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} CODEX_REVIEW {codex_review_file} DIFF {diff_file} VISUAL_REPORT {visual_report_file} | claude --model {claude_model} --effort {claude_effort} --print > {review_file}",
-    "review_fixer": "(python3 {control_repo}/scripts/render_prompt.py PROMPT {review_fixer_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} REVIEW {review_file} CODEX_REVIEW {codex_review_file} VISUAL_REPORT {visual_report_file} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} AGENTS {agents_file} CONVERSATION {conversation_file} ANSWERS {answers_file}; printf \"\\nATTEMPT: {attempt}\\n\") | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
+    "review_fixer": "(python3 {control_repo}/scripts/render_prompt.py PROMPT {review_fixer_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} REVIEW {review_file} CODEX_REVIEW {codex_review_file} VISUAL_REPORT {visual_report_file} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} AGENTS {agents_file} CONVERSATION {conversation_file} HANDOFF {handoff_file} ANSWERS {answers_file}; printf \"\\nATTEMPT: {attempt}\\n\") | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
     "quality_gate": "python3 {control_repo}/scripts/run_quality_gates.py {worktree}",
     "visual_verifier": "python3 {control_repo}/scripts/render_prompt.py PROMPT {visual_auditor_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} FRONTEND_QUALITY {frontend_quality_reference} RELEASE_GATES {release_gates_reference} REVISION_FINGERPRINT literal:{revision_fingerprint} VISUAL_SCREENSHOTS_DIR {visual_screenshots_dir} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} AGENTS {agents_file} | codex exec --sandbox workspace-write --add-dir {run_dir} --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -o {visual_report_file} -",
     "codex_reviewer": "python3 {control_repo}/scripts/render_prompt.py PROMPT {codex_reviewer_prompt} PRODUCT_QUALITY_SKILL {product_quality_skill} FRONTEND_QUALITY {frontend_quality_reference} BACKEND_QUALITY {backend_quality_reference} RELEASE_GATES {release_gates_reference} TASK {task_file} PLAN {plan_file} ARCHITECTURE {architecture_file} TEST_PLAN {test_plan_file} TEST_RESULTS {tester_log_file} QUALITY_RESULTS {quality_gate_log_file} VISUAL_REPORT {visual_report_file} DIFF {diff_file} | codex exec --sandbox read-only --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -o {codex_review_file} -",
@@ -69,5 +83,11 @@
     "integrator": "python3 {control_repo}/scripts/render_prompt.py PROMPT {integrator_prompt} CODEX_QUALITY_PROFILE {codex_quality_prompt} TASK {task_file} ARCHITECTURE {architecture_file} AGENTS {agents_file} CONVERSATION {conversation_file} ANSWERS {answers_file} | codex exec --sandbox workspace-write --model {codex_model} -c model_reasoning_effort={codex_effort} {codex_image_args} --cd {worktree} -",
     "commit": "git add -A && git commit -m {quoted_title}",
     "pr": "gh pr create --draft --title {quoted_title} --body-file {report_file}"
+  },
+  "fallback": {
+    "enabled": true,
+    "capacity_first_retry_delay_seconds": 30,
+    "capacity_retry_budget_seconds": 300,
+    "claude_permission_flags": "--permission-mode acceptEdits"
   }
 }
