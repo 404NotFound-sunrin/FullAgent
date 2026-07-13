@@ -55,6 +55,56 @@ Increasing a bound is useful only when each attempt makes progress. Repeated
 identical findings usually mean the fixer lacks context, the acceptance
 criterion is contradictory, or the environment cannot run the product.
 
+## Capacity Error Policy
+
+Provider saturation (capacity, overloaded, quota, 429/529) is classified
+separately from generic transient failures and is never treated as a quality
+failure:
+
+1. First capacity error: one short same-model retry
+   (`fallback.capacity_first_retry_delay_seconds`, default 30s).
+2. Second consecutive capacity error: stop retrying that executor and switch
+   CLI vendors (codex stages re-run through `claude --print`, claude stages
+   through `codex exec`) with the same rendered prompt.
+3. If the fallback executor also fails on capacity, the run ends with status
+   `infra_interrupted` — worktree and artifacts preserved for resume — instead
+   of `failed`.
+4. Total capacity retry waiting is capped by
+   `fallback.capacity_retry_budget_seconds` (default 300s). Waiting longer than
+   five minutes is a queueing strategy, not a recovery strategy.
+
+Every stage refreshes `HANDOFF.md` in the run directory (branch, worktree,
+last command, failing-test tail, `git status`), so a replacement executor
+resumes from the checkpoint plus `git diff` — not from the full conversation.
+
+## Quality Gate Ladder
+
+Each gate must pass before the next runs; a red gate stops the ladder there:
+
+```
+static checks → unit tests → integration tests → production build
+  → browser verification (visual_verifier) → responsive/visual review
+    → final approval (reviewer)
+```
+
+Final approval requires all of: zero type/lint errors, all tests passing, a
+successful production build, browser-verified core user journeys, external-API
+failure states exercised, desktop and mobile visual review, and zero unexpected
+console errors. A success verdict without this evidence is a reporting bug.
+
+## Operational Targets
+
+`state.json` records `stage_metrics` per stage (duration, attempts, transient
+retries, capacity errors, fallback use). Compare against these targets:
+
+- Detect capacity error → executor switch: within 5 minutes.
+- Consecutive same-error retries: at most 2 per executor.
+- Handoff to resume: within 10 minutes using `HANDOFF.md` + `git diff`.
+- Failing tests triaged by cause (code defect / bad test assumption /
+  external dependency / test environment): 100%.
+- Core browser journeys skipped in verification: 0.
+- Final success verdicts without verification evidence: 0.
+
 ## Common Failure Playbook
 
 ### `implementation_missing`
@@ -83,6 +133,12 @@ The Completion Result lists which acceptance sources remain blocked. Inspect
 all of `visual_report.md`, `codex-review.md`, and `review.md`; Review Fixer is
 also given all three. A frontend repair triggers a fresh visual audit on the
 next revision.
+
+### `infra_interrupted`
+
+Both executors hit provider capacity within the retry budget. Nothing about
+the product is wrong: the worktree, snapshots, and `HANDOFF.md` are the resume
+point. Re-run the stage command from `HANDOFF.md` once a provider recovers.
 
 ### `failed`
 

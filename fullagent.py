@@ -45,6 +45,12 @@ DEFAULT_CONFIG = {
         "claude": {"name": "sonnet", "effort": "medium"},
         "codex": {"name": "gpt-5.4", "effort": "high"},
     },
+    "fallback": {
+        "enabled": True,
+        "capacity_first_retry_delay_seconds": 30,
+        "capacity_retry_budget_seconds": 300,
+        "claude_permission_flags": "--permission-mode acceptEdits",
+    },
     "codex_quality": {
         "enabled": True,
         "write_agents_md": True,
@@ -293,6 +299,16 @@ def main() -> int:
     except KeyboardInterrupt:
         status = "interrupted"
         add_message(ctx, "orchestrator", "FullAgent", "Interrupted", "Run interrupted by user.")
+        return finish(ctx, status, config, args)
+    except InfraInterrupted as exc:
+        # Provider saturation, not a quality failure: preserve the run for resume.
+        status = "infra_interrupted"
+        update_state(
+            ctx,
+            "infra_interrupted",
+            read_state_value(ctx, "current_stage", "unknown"),
+            {"failure_summary": f"{type(exc).__name__}: {exc}"},
+        )
         return finish(ctx, status, config, args)
     except Exception as exc:
         status = "failed"
@@ -1818,6 +1834,7 @@ ARENA_STATUS_RANK = {
     "tests_failed": 2,
     "failed": 3,
     "interrupted": 4,
+    "infra_interrupted": 4,
 }
 
 
@@ -2359,13 +2376,24 @@ def run_stage(
         "Stage Started",
         f"Command:\n\n```bash\n{rendered}\n```",
     )
-    attempts: list[subprocess.CompletedProcess[str]] = []
+    attempts: list[tuple[str, subprocess.CompletedProcess[str]]] = []
     max_retries = int(config.get("max_stage_retries", 2))
-    for retry in range(max_retries + 1):
+    fallback = fallback_config(config)
+    capacity_budget = float(fallback.get("capacity_retry_budget_seconds", 300))
+    capacity_first_delay = float(fallback.get("capacity_first_retry_delay_seconds", 30))
+    stage_started = time.monotonic()
+    capacity_wait_total = 0.0
+    capacity_errors = 0
+    consecutive_capacity = 0
+    transient_retries = 0
+    using_fallback = False
+    active_command = rendered
+
+    def execute(command: str) -> subprocess.CompletedProcess[str]:
         # start_new_session puts the stage in its own process group, so a timeout
         # or Ctrl-C kills grandchildren (claude/codex) too instead of orphaning them.
         process = subprocess.Popen(
-            rendered,
+            command,
             cwd=stage_cwd(ctx),
             shell=True,
             text=True,
@@ -2376,14 +2404,14 @@ def run_stage(
         )
         try:
             stdout, stderr = process.communicate(timeout=stage_timeout(config, name))
-            result = subprocess.CompletedProcess(
-                args=rendered, returncode=process.returncode, stdout=stdout, stderr=stderr
+            return subprocess.CompletedProcess(
+                args=command, returncode=process.returncode, stdout=stdout, stderr=stderr
             )
         except subprocess.TimeoutExpired:
             kill_process_group(process)
             stdout, stderr = process.communicate()
-            result = subprocess.CompletedProcess(
-                args=rendered,
+            return subprocess.CompletedProcess(
+                args=command,
                 returncode=124,
                 stdout=stdout or "",
                 stderr=f"{stderr or ''}\nStage timed out after {stage_timeout(config, name)} seconds.",
@@ -2391,24 +2419,87 @@ def run_stage(
         except KeyboardInterrupt:
             kill_process_group(process)
             raise
-        attempts.append(result)
-        if result.returncode == 0 or not is_transient_stage_failure(result) or retry == max_retries:
+
+    infra_exhausted = False
+    while True:
+        result = execute(active_command)
+        attempts.append((active_command, result))
+        if result.returncode == 0:
             break
-        update_state(ctx, "running", name, {"stage_retry": retry + 1})
-        add_message(
-            ctx, name, role_name(config, name),
-            f"Transient Failure: Retry {retry + 1}/{max_retries}",
-            result.stderr or result.stdout or f"Exit code {result.returncode}",
-        )
-        time.sleep(min(2 ** retry, 4))
+
+        if is_capacity_stage_failure(result):
+            capacity_errors += 1
+            consecutive_capacity += 1
+            # First capacity error on this executor: one short same-model retry.
+            if consecutive_capacity == 1 and capacity_wait_total + capacity_first_delay <= capacity_budget:
+                update_state(ctx, "running", name, {"stage_retry_reason": "capacity"})
+                add_message(
+                    ctx, name, role_name(config, name),
+                    "Capacity Error: short same-model retry",
+                    result.stderr or result.stdout or f"Exit code {result.returncode}",
+                )
+                time.sleep(capacity_first_delay)
+                capacity_wait_total += capacity_first_delay
+                continue
+            # Second consecutive capacity error: stop retrying this executor
+            # and cross over to the other CLI vendor.
+            if not using_fallback and fallback.get("enabled", True):
+                fallback_command = build_fallback_command(active_command, ctx, config)
+                if fallback_command:
+                    using_fallback = True
+                    consecutive_capacity = 0
+                    update_state(ctx, "running", name, {"stage_fallback": "cross_cli"})
+                    add_message(
+                        ctx, name, role_name(config, name),
+                        "Capacity Fallback: switching executor CLI",
+                        f"Command:\n\n```bash\n{fallback_command}\n```",
+                    )
+                    active_command = fallback_command
+                    continue
+            infra_exhausted = True
+            break
+
+        consecutive_capacity = 0
+        if is_transient_stage_failure(result) and transient_retries < max_retries:
+            transient_retries += 1
+            update_state(ctx, "running", name, {"stage_retry": transient_retries})
+            add_message(
+                ctx, name, role_name(config, name),
+                f"Transient Failure: Retry {transient_retries}/{max_retries}",
+                result.stderr or result.stdout or f"Exit code {result.returncode}",
+            )
+            time.sleep(min(2 ** transient_retries, 4))
+            continue
+        break
+
     log_file.write_text(
         "\n\n".join(
-            f"# Attempt {index}\n$ {rendered}\n\n## stdout\n{attempt.stdout}"
+            f"# Attempt {index}\n$ {attempt_command}\n\n## stdout\n{attempt.stdout}"
             f"\n\n## stderr\n{attempt.stderr}"
-            for index, attempt in enumerate(attempts, start=1)
+            for index, (attempt_command, attempt) in enumerate(attempts, start=1)
         ) + "\n",
         encoding="utf-8",
     )
+    record_stage_metrics(ctx, name, {
+        "duration_seconds": round(time.monotonic() - stage_started, 1),
+        "attempts": len(attempts),
+        "transient_retries": transient_retries,
+        "capacity_errors": capacity_errors,
+        "fallback_used": using_fallback,
+        "exit_code": result.returncode,
+    })
+    write_handoff(ctx, name, active_command, result)
+    if infra_exhausted:
+        add_message(
+            ctx, name, role_name(config, name),
+            "Infrastructure Interrupted",
+            "Every executor hit capacity errors. The run is preserved for resume; "
+            f"see HANDOFF.md and {log_file}.",
+        )
+        raise InfraInterrupted(
+            f"Stage {name} interrupted by provider capacity errors after "
+            f"{capacity_errors} attempts. See {log_file}"
+        )
     output = result.stdout.strip() or result.stderr.strip() or "No output."
     add_message(
         ctx,
@@ -2428,12 +2519,169 @@ TRANSIENT_STAGE_PATTERNS = re.compile(
     r"service unavailable|gateway timeout|\b50[234]\b)"
 )
 
+# Provider-side saturation, as opposed to generic network flakiness above.
+# These get a bounded retry-then-switch-executor policy instead of blind
+# same-model retries, and end the run as `infra_interrupted`, not `failed`.
+CAPACITY_PATTERNS = re.compile(
+    r"(?i)(capacity|overloaded|insufficient[_ ]quota|usage limit|quota exceeded|"
+    r"model.{0,20}unavailable|\b529\b|\b429\b)"
+)
+
+
+class InfraInterrupted(RuntimeError):
+    """Raised when a stage cannot run because every executor is saturated.
+
+    Distinct from a quality failure: the work in the worktree is intact and
+    the run should be resumed later, not judged as failed."""
+
 
 def is_transient_stage_failure(result: subprocess.CompletedProcess[str]) -> bool:
     """Classify infrastructure failures that are safe to resume and retry."""
     if result.returncode in {124, 137, 143}:
         return True
     return bool(TRANSIENT_STAGE_PATTERNS.search(result.stdout + "\n" + result.stderr))
+
+
+def is_capacity_stage_failure(result: subprocess.CompletedProcess[str]) -> bool:
+    """Classify provider capacity/quota saturation (subset of infra failures)."""
+    if result.returncode == 0:
+        return False
+    return bool(CAPACITY_PATTERNS.search(result.stdout + "\n" + result.stderr))
+
+
+def fallback_config(config: dict[str, Any]) -> dict[str, Any]:
+    fallback = config.get("fallback", {})
+    return fallback if isinstance(fallback, dict) else {}
+
+
+CODEX_OUTPUT_FLAG = re.compile(r"-o\s+(\S+)")
+SHELL_REDIRECT = re.compile(r"\s*>\s*(\S+)\s*$")
+
+
+def build_fallback_command(rendered: str, ctx: RunContext, config: dict[str, Any]) -> str | None:
+    """Swap the executor CLI in a rendered stage command (codex ⇄ claude).
+
+    The prompt-producing left side of the pipe is reused verbatim; only the
+    consuming CLI segment is replaced. Different vendors rarely saturate at
+    the same time, so this is the primary capacity escape hatch."""
+    models = config.get("models", DEFAULT_CONFIG["models"])
+    claude_model = models.get("claude", {})
+    codex_model = models.get("codex", {})
+    worktree = shlex.quote(str(ctx.worktree))
+
+    codex_split = rendered.rfind("| codex exec")
+    claude_split = rendered.rfind("| claude ")
+
+    if codex_split > claude_split and codex_split != -1:
+        prefix = rendered[:codex_split]
+        codex_segment = rendered[codex_split:]
+        output_match = CODEX_OUTPUT_FLAG.search(codex_segment)
+        redirect = f" > {output_match.group(1)}" if output_match else ""
+        permission_flags = fallback_config(config).get(
+            "claude_permission_flags", "--permission-mode acceptEdits"
+        )
+        return (
+            f"{prefix}| claude --model {claude_model.get('name', 'sonnet')} "
+            f"--effort {claude_model.get('effort', 'medium')} --print "
+            f"{permission_flags}{redirect}"
+        )
+
+    if claude_split != -1:
+        prefix = rendered[:claude_split]
+        claude_segment = rendered[claude_split:]
+        redirect_match = SHELL_REDIRECT.search(claude_segment)
+        output_flag = f"-o {redirect_match.group(1)} " if redirect_match else ""
+        return (
+            f"{prefix}| codex exec --sandbox workspace-write "
+            f"--model {codex_model.get('name', 'gpt-5.4')} "
+            f"-c model_reasoning_effort={codex_model.get('effort', 'medium')} "
+            f"--cd {worktree} {output_flag}-"
+        )
+
+    return None
+
+
+def record_stage_metrics(ctx: RunContext, name: str, metrics: dict[str, Any]) -> None:
+    """Accumulate per-stage operational metrics in state.json under stage_metrics."""
+    existing = read_state_value(ctx, "stage_metrics", {})
+    if not isinstance(existing, dict):
+        existing = {}
+    existing[name] = metrics
+    update_state(
+        ctx,
+        read_state_value(ctx, "status", "running"),
+        read_state_value(ctx, "current_stage", name),
+        {"stage_metrics": existing},
+    )
+
+
+def write_handoff(
+    ctx: RunContext,
+    name: str,
+    command: str,
+    result: subprocess.CompletedProcess[str],
+) -> None:
+    """Refresh the run checkpoint so a replacement executor can resume from
+    files instead of replaying the whole conversation."""
+    def tail(path: Path, lines: int = 30) -> str:
+        if not path.exists():
+            return "(not produced yet)"
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
+        return "\n".join(content.splitlines()[-lines:]) or "(empty)"
+
+    changed_files = "(worktree missing)"
+    if ctx.worktree.exists():
+        status_proc = subprocess.run(
+            ["git", "-C", str(ctx.worktree), "status", "--short"],
+            capture_output=True,
+            text=True,
+        )
+        changed_files = status_proc.stdout.strip() or "(clean)"
+
+    handoff = ctx.run_dir / "HANDOFF.md"
+    handoff.write_text(
+        "\n".join(
+            [
+                f"# Handoff: {ctx.title}",
+                "",
+                f"- Updated: {dt.datetime.now().isoformat(timespec='seconds')}",
+                f"- Branch: `{ctx.branch}`",
+                f"- Worktree: `{ctx.worktree}`",
+                f"- Last stage: `{name}` (exit code {result.returncode})",
+                "",
+                "## Last command",
+                "",
+                "```bash",
+                command,
+                "```",
+                "",
+                "## Modified files (git status --short)",
+                "",
+                "```",
+                changed_files,
+                "```",
+                "",
+                "## Latest test results (tail)",
+                "",
+                "```",
+                tail(ctx.run_dir / "tester.log"),
+                "```",
+                "",
+                "## Latest quality gate results (tail)",
+                "",
+                "```",
+                tail(ctx.run_dir / "quality_gate.log"),
+                "```",
+                "",
+                "## Resume",
+                "",
+                f"- Re-run the failing stage command above from `{ctx.worktree}`.",
+                "- Diff so far: `git -C {0} diff`".format(ctx.worktree),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
 
 def kill_process_group(process: subprocess.Popen) -> None:
@@ -2497,6 +2745,7 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
+        "handoff_file": shlex.quote(str(ctx.run_dir / "HANDOFF.md")),
         "conversation_file": shlex.quote(str(ctx.run_dir / "conversation.md")),
         "agents_file": shlex.quote(str(ctx.worktree / "AGENTS.md")),
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
