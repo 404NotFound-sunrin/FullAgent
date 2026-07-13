@@ -27,11 +27,23 @@ below, treat it as binding workflow context.
 5. Keep the changes narrowly scoped to integration. Do not invent features,
    redesign working shard internals, or broaden the task.
 6. Leave the worktree ready for the configured test command.
+7. Reconcile startup, configuration, migrations, seed/demo data, and navigation
+   so the combined product has one reproducible runtime contract.
 
 If the shards are genuinely independent and no integration seam exists, make
 no changes and exit successfully. Do not commit; the orchestrator owns commits.
+This stage may resume after transient failure, so inspect existing resolutions
+and never apply the same import, registration, or migration twice.
 
 If two shards expose incompatible contracts and the intended contract cannot
 be determined from the task, architecture, tests, or conversation, print
 `QUESTION: <specific contract decision>` and stop before wiring them
 incorrectly. Continue after Claude's answer is supplied.
+
+## Related Workflow Nodes
+
+- [Shard splitter](claude-splitter.md)
+- [Merge fixer](codex-merge-fixer.md)
+- [Claude Answerer](claude-answerer.md)
+- [Test writer](codex-test-writer.md)
+- [Shard integration design record](../codex-task-shard-integration.md)

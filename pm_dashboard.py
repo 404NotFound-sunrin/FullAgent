@@ -22,9 +22,16 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
+MODEL_EFFORTS = {
+    "claude": {"low", "medium", "high", "max"},
+    "codex": {"minimal", "low", "medium", "high", "xhigh"},
+}
 
 # Agent roster mirrors the stages in fullagent.py. `stage` matches the
 # current_stage values written to state.json and the stage frontmatter in
@@ -194,6 +201,7 @@ def run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
         "current_stage": state.get("current_stage", ""),
         "branch": state.get("branch", ""),
         "worktree": state.get("worktree", ""),
+        "models": state.get("models", {}),
         "updated_at": state.get("updated_at", ""),
         "winner": state.get("winner", ""),
         "messages": messages,
@@ -309,6 +317,7 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
                 "orchestrator_pid": pid,
                 "current_stage": stage,
                 "branch": state.get("branch", ""),
+                "models": state.get("models", {}),
                 "updated_at": updated_at,
                 "progress": round(index / (len(PIPELINE) - 1), 3),
                 "detected_skills": state.get("detected_skills", []),
@@ -673,6 +682,37 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
           <label class="check"><input id="f-overnight" type="checkbox"> 오버나이트 모드</label>
         </div>
       </div>
+      <div class="form-row">
+        <div>
+          <label>Claude 모델</label>
+          <input id="f-claude-model" type="text" list="claude-models" value="sonnet" autocomplete="off">
+          <datalist id="claude-models">
+            <option value="sonnet"><option value="opus"><option value="haiku">
+          </datalist>
+        </div>
+        <div>
+          <label>Claude effort</label>
+          <select id="f-claude-effort">
+            <option value="low">Low</option><option value="medium">Medium</option>
+            <option value="high">High</option><option value="max">Max</option>
+          </select>
+        </div>
+        <div>
+          <label>Codex 모델</label>
+          <input id="f-codex-model" type="text" list="codex-models" value="gpt-5.4" autocomplete="off">
+          <datalist id="codex-models">
+            <option value="gpt-5.4"><option value="gpt-5.3-codex">
+          </datalist>
+        </div>
+        <div>
+          <label>Codex effort</label>
+          <select id="f-codex-effort">
+            <option value="minimal">Minimal</option><option value="low">Low</option>
+            <option value="medium">Medium</option><option value="high">High</option>
+            <option value="xhigh">XHigh</option>
+          </select>
+        </div>
+      </div>
       <label>설계 — brief.md <span class="hint">비워두면 태스크 요약만 전달됩니다. 승인 기준(Acceptance Criteria)과 Non-Goals가 특히 중요합니다.</span></label>
       <textarea id="f-brief" rows="16" spellcheck="false"></textarea>
       <label>디자인 — design.md <span class="hint">화면·컴포넌트·비주얼·인터랙션. 필요 없으면 비워두세요.</span></label>
@@ -761,6 +801,8 @@ function render(data) {
       <div class="bar"><div style="width:${Math.round(r.progress * 100)}%"></div></div>
       <div class="chips">
         <span>단계: ${STAGE_LABEL[r.current_stage] || esc(r.current_stage)}</span>
+        ${r.models?.claude ? `<span>Claude ${esc(r.models.claude.name)} · ${esc(r.models.claude.effort)}</span>` : ""}
+        ${r.models?.codex ? `<span>Codex ${esc(r.models.codex.name)} · ${esc(r.models.codex.effort)}</span>` : ""}
         ${attempts.map((a) => `<span>${a}</span>`).join("")}
         ${(r.detected_skills || []).map((k) => `<span>#${esc(k)}</span>`).join("")}
         <span>메시지 ${r.message_count}건</span>
@@ -830,7 +872,7 @@ function drawPanel() {
     panel.innerHTML = `
       <div class="head"><h2>${esc(d.title)} <span class="badge ${badgeClass(d)}">${STATUS_LABEL[d.status] || esc(d.status)}</span></h2>
         <button class="close">닫기 ✕</button></div>
-      <div class="sub">${esc(d.run_id)} · ${esc(d.branch)} · 단계: ${STAGE_LABEL[d.current_stage] || esc(d.current_stage)}${d.winner ? " · 🏆 " + esc(d.winner) : ""}</div>
+      <div class="sub">${esc(d.run_id)} · ${esc(d.branch)} · 단계: ${STAGE_LABEL[d.current_stage] || esc(d.current_stage)}${d.models?.claude ? ` · Claude ${esc(d.models.claude.name)}/${esc(d.models.claude.effort)}` : ""}${d.models?.codex ? ` · Codex ${esc(d.models.codex.name)}/${esc(d.models.codex.effort)}` : ""}${d.winner ? " · 🏆 " + esc(d.winner) : ""}</div>
       ${tabsHtml(tabs)}${bodyHtml}`;
   } else {
     const tabs = ["활동 내역", "산출물"];
@@ -896,6 +938,14 @@ document.querySelector(".nav").addEventListener("click", async (e) => {
       const t = await (await fetch("/api/templates")).json();
       if (!document.getElementById("f-brief").value) document.getElementById("f-brief").value = t.brief || "";
       if (!document.getElementById("f-design").value) document.getElementById("f-design").value = t.design || "";
+      if (t.models?.claude) {
+        document.getElementById("f-claude-model").value = t.models.claude.name || "sonnet";
+        document.getElementById("f-claude-effort").value = t.models.claude.effort || "low";
+      }
+      if (t.models?.codex) {
+        document.getElementById("f-codex-model").value = t.models.codex.name || "gpt-5.4";
+        document.getElementById("f-codex-effort").value = t.models.codex.effort || "low";
+      }
     } catch (err) { /* 템플릿 없이 진행 */ }
   }
 });
@@ -913,6 +963,10 @@ document.getElementById("f-submit").addEventListener("click", async () => {
     mode: document.getElementById("f-mode").value,
     count: document.getElementById("f-count").value,
     overnight: document.getElementById("f-overnight").checked,
+    claude_model: document.getElementById("f-claude-model").value,
+    claude_effort: document.getElementById("f-claude-effort").value,
+    codex_model: document.getElementById("f-codex-model").value,
+    codex_effort: document.getElementById("f-codex-effort").value,
     brief: document.getElementById("f-brief").value,
     design: document.getElementById("f-design").value,
   };
@@ -959,16 +1013,48 @@ def repo_root(runs_dir: Path) -> Path | None:
     return repo if (repo / "fullagent.py").exists() else None
 
 
-def read_templates(runs_dir: Path) -> dict[str, str]:
+def read_templates(runs_dir: Path) -> dict[str, Any]:
     repo = repo_root(runs_dir)
-    templates = {"brief": "", "design": ""}
+    templates: dict[str, Any] = {
+        "brief": "", "design": "",
+        "models": {
+            "claude": {"name": "sonnet", "effort": "low"},
+            "codex": {"name": "gpt-5.4", "effort": "low"},
+        },
+    }
     if repo is None:
         return templates
     for name in templates:
+        if name == "models":
+            continue
         path = repo / "templates" / f"{name}.md"
         if path.exists():
             templates[name] = path.read_text(encoding="utf-8", errors="replace")
+    config_file = repo / "fullagent.json"
+    if config_file.exists():
+        try:
+            models = json.loads(config_file.read_text(encoding="utf-8")).get("models")
+            if isinstance(models, dict):
+                templates["models"] = models
+        except (OSError, json.JSONDecodeError):
+            pass
     return templates
+
+
+def selected_models(payload: dict[str, Any]) -> tuple[dict[str, str], str | None]:
+    selected: dict[str, str] = {}
+    for provider in ("claude", "codex"):
+        model = str(payload.get(f"{provider}_model") or "").strip()
+        effort = str(payload.get(f"{provider}_effort") or "").strip()
+        if model:
+            if not MODEL_NAME_PATTERN.fullmatch(model):
+                return {}, f"{provider} 모델 이름이 올바르지 않습니다."
+            selected[f"{provider}_model"] = model
+        if effort:
+            if effort not in MODEL_EFFORTS[provider]:
+                return {}, f"{provider} effort 값이 올바르지 않습니다."
+            selected[f"{provider}_effort"] = effort
+    return selected, None
 
 
 def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -981,6 +1067,9 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
         return {"error": "제품 프로젝트 이름을 입력하세요."}
     if not task:
         return {"error": "태스크 요약을 입력하세요."}
+    models, model_error = selected_models(payload)
+    if model_error:
+        return {"error": model_error}
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     inbox = repo / "briefs" / stamp
     inbox.mkdir(parents=True, exist_ok=True)
@@ -1007,6 +1096,11 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
         command.append("--fast")
     if payload.get("overnight"):
         command.append("--overnight")
+    for provider in ("claude", "codex"):
+        for field in ("model", "effort"):
+            key = f"{provider}_{field}"
+            if key in models:
+                command.extend([f"--{provider}-{field}", models[key]])
     log = open(inbox / "launch.log", "wb")
     process = subprocess.Popen(
         command, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
@@ -1014,7 +1108,11 @@ def launch_run(runs_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     log.close()
     return {
         "ok": True,
-        "message": f"런 시작됨 ({'기본' if mode == 'default' else mode}). 몇 초 뒤 현황 탭에 나타납니다.",
+        "message": (
+            f"런 시작됨 ({'기본' if mode == 'default' else mode}, "
+            f"Claude {models.get('claude_model', '기본값')}, "
+            f"Codex {models.get('codex_model', '기본값')}). 몇 초 뒤 현황 탭에 나타납니다."
+        ),
         "inbox": str(inbox),
         "pid": process.pid,
     }

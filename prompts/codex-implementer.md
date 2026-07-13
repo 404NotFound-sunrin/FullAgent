@@ -14,6 +14,9 @@ binding workflow context alongside the task, plan, and architecture.
 # Rules
 
 - Read the repository before editing.
+- This stage may be retried after a transient CLI failure. Inspect existing
+  uncommitted work first, preserve correct partial progress, and resume
+  idempotently instead of recreating or duplicating it.
 - Keep changes scoped to the plan and user task.
 - Prefer existing patterns over new abstractions.
 - Treat `architecture.md` as a binding module map. Create its directories and
@@ -31,6 +34,10 @@ binding workflow context alongside the task, plan, and architecture.
 - Add or update tests when behavior changes.
 - Do not commit.
 - Leave the worktree ready for the configured test command.
+- Make the documented install/start path actually work from a clean checkout.
+  Add concise run instructions and deterministic demo/seed data when the task
+  needs them; do not leave reviewers to reverse-engineer startup.
+- Complete the acceptance matrix, not just the easiest implementation steps.
 - If the plan/architecture calls for a user-facing capability and the product
   has a frontend, implement the frontend wiring in the same change (the page
   or component that calls the endpoint and renders its states) — a backend
@@ -57,3 +64,11 @@ binding workflow context alongside the task, plan, and architecture.
   without making the uncertain change.
 - If an ANSWERS section is provided below, treat it as binding decisions and
   continue the implementation accordingly. Do not re-ask answered questions.
+
+## Related Workflow Nodes
+
+- [Architect](claude-architect.md)
+- [Test writer](codex-test-writer.md)
+- [Fixer](codex-fixer.md)
+- [Visual auditor](codex-visual-auditor.md)
+- [Product quality skill](../skills/fullagent-product-quality/SKILL.md)

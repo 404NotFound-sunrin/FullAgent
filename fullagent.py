@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -32,6 +33,7 @@ DEFAULT_CONFIG = {
     "max_fix_attempts": 3,
     "max_review_attempts": 4,
     "max_question_rounds": 4,
+    "max_stage_retries": 2,
     "default_timeout_seconds": 1800,
     "stage_timeouts": {},
     "child_process_timeout_seconds": 14400,
@@ -39,6 +41,10 @@ DEFAULT_CONFIG = {
     "visual_approval_pattern": "(?im)^\\s*VISUAL_APPROVED\\s*$",
     "codex_review_clear_pattern": "(?im)^\\s*CODEX_REVIEW_CLEAR\\s*$",
     "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
+    "models": {
+        "claude": {"name": "sonnet", "effort": "medium"},
+        "codex": {"name": "gpt-5.4", "effort": "high"},
+    },
     "codex_quality": {
         "enabled": True,
         "write_agents_md": True,
@@ -126,6 +132,7 @@ TEXT_ATTACHMENT_SUFFIXES = {
 
 FULLAGENT_AGENTS_START = "<!-- FULLAGENT:codex-quality:start -->"
 FULLAGENT_AGENTS_END = "<!-- FULLAGENT:codex-quality:end -->"
+MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
 
 @dataclass(frozen=True)
 class RunContext:
@@ -160,6 +167,7 @@ def main() -> int:
         return list_runs(control_repo)
 
     config = load_config(control_repo / "fullagent.json")
+    apply_model_overrides(config, args)
 
     if args.doctor:
         return doctor(control_repo, config)
@@ -195,7 +203,7 @@ def main() -> int:
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
     ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    update_state(ctx, "created", "task")
+    update_state(ctx, "created", "task", {"models": config["models"]})
     write_task(ctx, task)
     add_message(ctx, "user", "User", "Hackathon Brief", task)
 
@@ -260,8 +268,6 @@ def main() -> int:
         if not run_quality_gates_with_fixes(ctx, config):
             return finish(ctx, "quality_failed", config, args)
 
-        run_visual_verifier(ctx, config)
-
         approved = run_review_loop(ctx, config)
         if not approved:
             status = "review_rejected"
@@ -290,6 +296,12 @@ def main() -> int:
         return finish(ctx, status, config, args)
     except Exception as exc:
         status = "failed"
+        update_state(
+            ctx,
+            "failed",
+            read_state_value(ctx, "current_stage", "unknown"),
+            {"failure_summary": f"{type(exc).__name__}: {exc}"},
+        )
         add_message(
             ctx,
             "orchestrator",
@@ -318,6 +330,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--brief", help="Path to a hackathon brief or PRD Markdown file.")
     parser.add_argument("--design", help="Path to a design notes file.")
     parser.add_argument("--title", help="Short title used for run and branch names.")
+    parser.add_argument("--claude-model", help="Override the Claude model for this run.")
+    parser.add_argument(
+        "--claude-effort", choices=("low", "medium", "high", "max"),
+        help="Override Claude effort for this run.",
+    )
+    parser.add_argument("--codex-model", help="Override the Codex model for this run.")
+    parser.add_argument(
+        "--codex-effort", choices=("minimal", "low", "medium", "high", "xhigh"),
+        help="Override Codex reasoning effort for this run.",
+    )
     target_group = parser.add_mutually_exclusive_group()
     target_group.add_argument(
         "--target-repo",
@@ -571,6 +593,7 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
     # timeouts must be strictly positive.
     nonnegative_int_fields = [
         "max_fix_attempts", "max_review_attempts", "max_question_rounds",
+        "max_stage_retries",
     ]
     bad_fields = []
     for field in nonnegative_int_fields:
@@ -607,6 +630,44 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
         raise SystemExit(
             "fullagent.json has invalid codex_quality settings: " + ", ".join(bad_quality)
         )
+    validate_models(config.get("models", {}))
+
+
+def validate_models(models: Any) -> None:
+    if not isinstance(models, dict):
+        raise SystemExit("models must be an object")
+    effort_choices = {
+        "claude": {"low", "medium", "high", "max"},
+        "codex": {"minimal", "low", "medium", "high", "xhigh"},
+    }
+    problems = []
+    for provider, choices in effort_choices.items():
+        settings = models.get(provider)
+        if not isinstance(settings, dict):
+            problems.append(f"models.{provider} must be an object")
+            continue
+        name = settings.get("name")
+        effort = settings.get("effort")
+        if not isinstance(name, str) or not MODEL_NAME_PATTERN.fullmatch(name):
+            problems.append(f"models.{provider}.name={name!r}")
+        if effort not in choices:
+            problems.append(f"models.{provider}.effort={effort!r}")
+    if problems:
+        raise SystemExit("fullagent.json has invalid model settings: " + ", ".join(problems))
+
+
+def apply_model_overrides(config: dict[str, Any], args: argparse.Namespace) -> None:
+    models = config.setdefault("models", {})
+    for provider in ("claude", "codex"):
+        settings = models.setdefault(provider, {})
+        name = getattr(args, f"{provider}_model", None)
+        effort = getattr(args, f"{provider}_effort", None)
+        if name is not None:
+            if not MODEL_NAME_PATTERN.fullmatch(name):
+                raise SystemExit(f"Invalid --{provider}-model value: {name!r}")
+            settings["name"] = name
+        if effort is not None:
+            settings["effort"] = effort
 
 
 def required_stages(args: argparse.Namespace) -> list[str]:
@@ -1377,24 +1438,51 @@ def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HE
         return False
     (ctx.run_dir / "visual_screenshots").mkdir(parents=True, exist_ok=True)
     update_state(ctx, "running", "visual_verifier")
-    result = run_stage("visual_verifier", ctx, config, required=True, check=False)
+    fingerprint = revision_fingerprint(ctx, base)
+    result = run_stage(
+        "visual_verifier", ctx, config, required=True, check=False,
+        extra={"revision_fingerprint": fingerprint},
+    )
     visual_report_file = ctx.run_dir / "visual_report.md"
     capture_artifact_message(ctx, "visual_verifier", config, visual_report_file)
     report = (
         visual_report_file.read_text(encoding="utf-8", errors="replace")
         if visual_report_file.exists() else ""
     )
+    worktree_unchanged = revision_fingerprint(ctx, base) == fingerprint
     passed = bool(
         result.returncode == 0
+        and worktree_unchanged
         and re.search(config["visual_approval_pattern"], report)
-        and validate_visual_evidence(report, ctx.run_dir / "visual_screenshots")
+        and validate_visual_evidence(
+            report, ctx.run_dir / "visual_screenshots", fingerprint
+        )
     )
+    if not worktree_unchanged:
+        add_message(
+            ctx, "visual_verifier", role_name(config, "visual_verifier"),
+            "Visual Evidence Invalidated",
+            "The worktree changed while browser evidence was being captured; "
+            "a new acceptance revision is required.",
+        )
     update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": passed})
     return passed
 
 
-def validate_visual_evidence(report: str, screenshots_dir: Path) -> bool:
+def revision_fingerprint(ctx: RunContext, base: str = "HEAD") -> str:
+    """Fingerprint the exact reviewed diff, including intent-to-add files."""
+    result = subprocess.run(
+        ["git", "diff", "--binary", base], cwd=ctx.worktree, text=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    return hashlib.sha256(result.stdout).hexdigest()
+
+
+def validate_visual_evidence(
+    report: str, screenshots_dir: Path, expected_fingerprint: str
+) -> bool:
     required_headings = (
+        "## Revision",
         "## Runtime",
         "## Desktop Evidence",
         "## Mobile Evidence",
@@ -1403,6 +1491,11 @@ def validate_visual_evidence(report: str, screenshots_dir: Path) -> bool:
         "## Console And Network",
     )
     if not all(heading in report for heading in required_headings):
+        return False
+    fingerprint_match = re.search(
+        r"(?im)^\s*-\s*Fingerprint:\s*`?([0-9a-f]{64})`?\s*$", report
+    )
+    if not fingerprint_match or fingerprint_match.group(1) != expected_fingerprint:
         return False
     root = screenshots_dir.resolve()
     screenshots = []
@@ -1506,11 +1599,18 @@ def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
 
 
 def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "HEAD") -> bool:
+    """Run a closed verification loop.
+
+    Every candidate revision gets fresh deterministic, visual, and independent
+    review evidence.  In particular, a failed visual audit must not remain
+    sticky after the review fixer changes the frontend.
+    """
     max_attempts = int(config.get("max_review_attempts", 2))
     for attempt in range(max_attempts + 1):
         update_state(ctx, "running", "diff", {"review_attempt": attempt + 1})
         write_diff(ctx, base=diff_base)
 
+        run_visual_verifier(ctx, config, base=diff_base)
         run_codex_reviewer(ctx, config)
 
         update_state(ctx, "running", "reviewer", {"review_attempt": attempt + 1})
@@ -1552,7 +1652,6 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
                 "Review feedback was applied, but lint/type/build gates did not reach green.",
             )
             return False
-        run_visual_verifier(ctx, config, base=diff_base)
     return False
 
 
@@ -1579,6 +1678,7 @@ def finish(
     config: dict[str, Any],
     args: argparse.Namespace,
 ) -> int:
+    blockers = completion_blockers(ctx, status)
     report = [
         f"# FullAgent Report: {ctx.title}",
         "",
@@ -1587,6 +1687,8 @@ def finish(
         f"- Control repository: `{ctx.control_repo}`",
         f"- Product repository: `{ctx.repo}`",
         f"- Branch: `{ctx.branch}`",
+        f"- Claude model: `{config['models']['claude']['name']}` ({config['models']['claude']['effort']})",
+        f"- Codex model: `{config['models']['codex']['name']}` ({config['models']['codex']['effort']})",
         f"- Worktree: `{ctx.worktree}`",
         f"- Task: `{ctx.task_file}`",
         f"- Brainstorm: `{ctx.brainstorm_file}`",
@@ -1611,6 +1713,10 @@ def finish(
         f"- Commit requested: `{args.commit}`",
         f"- PR requested: `{args.pr}`",
         "",
+        "## Completion Result",
+        "",
+        *( ["- All required gates passed."] if not blockers else [f"- {item}" for item in blockers] ),
+        "",
         "## Morning Checklist",
         "",
         "- Open the dashboard and read the final review.",
@@ -1625,6 +1731,35 @@ def finish(
     write_runs_index(ctx.control_repo)
     print(ctx.report_file)
     return 0 if status == "approved" else 1
+
+
+def completion_blockers(ctx: RunContext, status: str) -> list[str]:
+    """Return actionable final blockers instead of only an opaque status."""
+    if status == "approved":
+        return []
+    blockers: list[str] = []
+    failure = read_state_value(ctx, "failure_summary", "")
+    if failure:
+        blockers.append(f"Pipeline error: `{failure}`")
+    if status in {"tests_failed", "tests_missing"}:
+        blockers.append(f"Test gate did not pass (`{status}`).")
+    if status == "quality_failed":
+        blockers.append("Lint, typecheck, build, or static quality gate did not pass.")
+    if status == "implementation_missing":
+        blockers.append("Implementer produced no meaningful product source change.")
+    if status == "review_rejected":
+        if read_state_value(ctx, "visual_gate_required", False) and not read_state_value(
+            ctx, "visual_gate_passed", False
+        ):
+            blockers.append("Visual browser verification did not pass with valid desktop/mobile evidence.")
+        if read_state_value(ctx, "codex_review_required", False) and not read_state_value(
+            ctx, "codex_review_clear", False
+        ):
+            blockers.append("Independent Codex review still has blocking findings.")
+        blockers.append("Final Claude review did not approve the latest verified revision.")
+    if not blockers:
+        blockers.append(f"Pipeline ended with status `{status}`.")
+    return blockers
 
 
 def finish_needs_input(
@@ -1718,6 +1853,14 @@ def build_run_context(
     )
 
 
+def append_model_overrides(command: list[str], args: argparse.Namespace) -> None:
+    for provider in ("claude", "codex"):
+        for field in ("model", "effort"):
+            value = getattr(args, f"{provider}_{field}", None)
+            if value:
+                command.extend([f"--{provider}-{field}", value])
+
+
 def run_arena(
     control_repo: Path,
     repo: Path,
@@ -1738,7 +1881,10 @@ def run_arena(
     hints = config.get("approach_hints") or DEFAULT_CONFIG["approach_hints"]
     children: list[tuple[str, subprocess.Popen[bytes], Any]] = []
     child_ids = [f"{arena_id}-c{index + 1}" for index in range(count)]
-    update_state(ctx, "running", "arena", {"arena_children": child_ids})
+    update_state(
+        ctx, "running", "arena",
+        {"arena_children": child_ids, "models": config["models"]},
+    )
     add_message(
         ctx,
         "arena",
@@ -1764,6 +1910,7 @@ def run_arena(
             "--approach",
             hints[index % len(hints)],
         ]
+        append_model_overrides(command, args)
         if args.overnight:
             command.append("--overnight")
         if args.brief:
@@ -1961,7 +2108,7 @@ def run_shards(
     require_nonempty_artifact(ctx.architecture_file, "architect")
     capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
 
-    update_state(ctx, "running", "splitter")
+    update_state(ctx, "running", "splitter", {"models": config["models"]})
     run_stage("splitter", ctx, config, required=True)
     shards_file = ctx.run_dir / "shards.md"
     shards = parse_shards(
@@ -2000,6 +2147,7 @@ def run_shards(
             "--title", f"{title}-샤드{index}-{shard['title'][:20]}",
             "--fast",
         ]
+        append_model_overrides(command, args)
         log = open(ctx.run_dir / f"shard-{index}.log", "wb")
         children.append(
             (cid, shard, subprocess.Popen(
@@ -2211,37 +2359,54 @@ def run_stage(
         "Stage Started",
         f"Command:\n\n```bash\n{rendered}\n```",
     )
-    # start_new_session puts the stage in its own process group, so a timeout
-    # or Ctrl-C kills grandchildren (claude/codex) too instead of orphaning them.
-    process = subprocess.Popen(
-        rendered,
-        cwd=stage_cwd(ctx),
-        shell=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=stage_timeout(config, name))
-        result = subprocess.CompletedProcess(
-            args=rendered, returncode=process.returncode, stdout=stdout, stderr=stderr
+    attempts: list[subprocess.CompletedProcess[str]] = []
+    max_retries = int(config.get("max_stage_retries", 2))
+    for retry in range(max_retries + 1):
+        # start_new_session puts the stage in its own process group, so a timeout
+        # or Ctrl-C kills grandchildren (claude/codex) too instead of orphaning them.
+        process = subprocess.Popen(
+            rendered,
+            cwd=stage_cwd(ctx),
+            shell=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        kill_process_group(process)
-        stdout, stderr = process.communicate()
-        result = subprocess.CompletedProcess(
-            args=rendered,
-            returncode=124,
-            stdout=stdout or "",
-            stderr=f"{stderr or ''}\nStage timed out after {stage_timeout(config, name)} seconds.",
+        try:
+            stdout, stderr = process.communicate(timeout=stage_timeout(config, name))
+            result = subprocess.CompletedProcess(
+                args=rendered, returncode=process.returncode, stdout=stdout, stderr=stderr
+            )
+        except subprocess.TimeoutExpired:
+            kill_process_group(process)
+            stdout, stderr = process.communicate()
+            result = subprocess.CompletedProcess(
+                args=rendered,
+                returncode=124,
+                stdout=stdout or "",
+                stderr=f"{stderr or ''}\nStage timed out after {stage_timeout(config, name)} seconds.",
+            )
+        except KeyboardInterrupt:
+            kill_process_group(process)
+            raise
+        attempts.append(result)
+        if result.returncode == 0 or not is_transient_stage_failure(result) or retry == max_retries:
+            break
+        update_state(ctx, "running", name, {"stage_retry": retry + 1})
+        add_message(
+            ctx, name, role_name(config, name),
+            f"Transient Failure: Retry {retry + 1}/{max_retries}",
+            result.stderr or result.stdout or f"Exit code {result.returncode}",
         )
-    except KeyboardInterrupt:
-        kill_process_group(process)
-        raise
+        time.sleep(min(2 ** retry, 4))
     log_file.write_text(
-        f"$ {rendered}\n\n## stdout\n{result.stdout}\n\n## stderr\n{result.stderr}\n",
+        "\n\n".join(
+            f"# Attempt {index}\n$ {rendered}\n\n## stdout\n{attempt.stdout}"
+            f"\n\n## stderr\n{attempt.stderr}"
+            for index, attempt in enumerate(attempts, start=1)
+        ) + "\n",
         encoding="utf-8",
     )
     output = result.stdout.strip() or result.stderr.strip() or "No output."
@@ -2255,6 +2420,20 @@ def run_stage(
     if check and result.returncode != 0:
         raise RuntimeError(f"Stage failed: {name}. See {log_file}")
     return result
+
+
+TRANSIENT_STAGE_PATTERNS = re.compile(
+    r"(?i)(rate.?limit|too many requests|connection (reset|refused|closed)|"
+    r"temporar(?:y|ily) unavailable|timed? out|timeout|bad gateway|"
+    r"service unavailable|gateway timeout|\b50[234]\b)"
+)
+
+
+def is_transient_stage_failure(result: subprocess.CompletedProcess[str]) -> bool:
+    """Classify infrastructure failures that are safe to resume and retry."""
+    if result.returncode in {124, 137, 143}:
+        return True
+    return bool(TRANSIENT_STAGE_PATTERNS.search(result.stdout + "\n" + result.stderr))
 
 
 def kill_process_group(process: subprocess.Popen) -> None:
@@ -2292,6 +2471,7 @@ def stage_cwd(ctx: RunContext) -> Path:
 
 def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> dict[str, str]:
     quality = codex_quality_config(config or {})
+    models = (config or DEFAULT_CONFIG).get("models", DEFAULT_CONFIG["models"])
     image_args = (
         codex_image_args(ctx)
         if codex_quality_enabled(config or {}) and quality.get("use_image_inputs", True)
@@ -2348,6 +2528,10 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "quoted_title": shlex.quote(ctx.title),
         "run_id": ctx.run_id,
         "branch": shlex.quote(ctx.branch),
+        "claude_model": shlex.quote(str(models["claude"]["name"])),
+        "claude_effort": shlex.quote(str(models["claude"]["effort"])),
+        "codex_model": shlex.quote(str(models["codex"]["name"])),
+        "codex_effort": shlex.quote(str(models["codex"]["effort"])),
     }
 
 

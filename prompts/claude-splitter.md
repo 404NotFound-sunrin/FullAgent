@@ -23,6 +23,9 @@ build in parallel git worktrees and merge back without conflicts.
 - Each shard body must be a complete, self-contained spec: exact files to
   create or modify, its owned module boundary and public API, expected
   behavior, and what tests to add.
+- Each shard must leave its owned capability runnable and testable. Put shared
+  runtime wiring and demo-data ownership in one integration shard or name an
+  explicit `TODO(integration)` seam for Codex Integrator.
 
 # Output Format (exactly this structure)
 
@@ -33,3 +36,10 @@ build in parallel git worktrees and merge back without conflicts.
 ## Shard 2: <short title>
 <complete spec for this shard>
 ```
+
+## Related Workflow Nodes
+
+- [Architect](claude-architect.md)
+- [Merge fixer](codex-merge-fixer.md)
+- [Integrator](codex-integrator.md)
+- [Shard integration design record](../codex-task-shard-integration.md)

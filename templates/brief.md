@@ -16,10 +16,21 @@ Who is the demo for?
 
 ## Acceptance Criteria
 
-- [ ] Core flow works end to end
-- [ ] Main failure state is handled
-- [ ] Demo data or seed state exists
-- [ ] No obvious secrets or unrelated changes
+| Criterion | User-visible proof | Automated proof | Blocking failure |
+|---|---|---|---|
+| Core flow works end to end | | | |
+| Main failure state is handled | | | |
+| Demo data or seed state exists | | | |
+| No obvious secrets or unrelated changes | diff review | safety gate | secret or unrelated scope |
+
+## Runtime Contract
+
+- Clean install command:
+- Start command and expected URL:
+- Required environment variables (never paste secrets):
+- Seed/demo-data command:
+- Health/readiness check:
+- External dependencies and expected failure behavior:
 
 ## Architecture Constraints
 
@@ -35,3 +46,14 @@ Who is the demo for?
 ## Demo Script
 
 Short script for the person presenting.
+
+## Stop Conditions
+
+- Conditions that must block approval rather than be deferred:
+
+## Related Notes
+
+- [Knowledge map](../DOCUMENTATION.md)
+- [Design template](design.md)
+- [Planner contract](../prompts/claude-planner.md)
+- [Release gates](../skills/fullagent-product-quality/references/release-gates.md)

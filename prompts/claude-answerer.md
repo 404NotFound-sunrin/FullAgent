@@ -20,9 +20,19 @@ decisively so development can continue without guessing.
 - Do not write code. Do not restate the whole plan.
 - Keep earlier decisions stable. If new evidence requires changing one, say
   explicitly what changed and why so later agents do not follow both versions.
+- Prefer the decision that preserves a complete, testable vertical slice and a
+  reproducible startup path. Never answer by relaxing an acceptance gate.
 - Output format, one block per question:
 
 ```
 Q: <the question>
 A: <the decision or answer, 1-5 lines>
 ```
+
+## Related Workflow Nodes
+
+- [Implementer](codex-implementer.md)
+- [Fixer](codex-fixer.md)
+- [Review fixer](codex-review-fixer.md)
+- [Integrator](codex-integrator.md)
+- [Architecture guide](../ARCHITECTURE.md)

@@ -17,6 +17,7 @@ For handoff, return:
 4. Tests to add or run
 5. Constraints and non-goals
 6. Definition of done
+7. Runtime/demo contract and evidence required per acceptance criterion
 
 For verification, return:
 
@@ -25,4 +26,16 @@ For verification, return:
 3. Risky changes
 4. Next Codex fix prompt
 
+Verification must use the latest revision's test, quality, browser, and review
+artifacts. Supply every distinct blocker in one coherent fix handoff.
+
 Keep instructions concrete, scoped, and executable.
+
+## Related Workflow Nodes
+
+- [Team workflow](../../teams/hackathon-claude-codex.md)
+- [Product lead](hackathon-product-lead.md)
+- [Hackathon architect](hackathon-architect.md)
+- [Test lead](hackathon-test-lead.md)
+- [Hackathon reviewer](hackathon-reviewer.md)
+- [Codex implementer](../../prompts/codex-implementer.md)

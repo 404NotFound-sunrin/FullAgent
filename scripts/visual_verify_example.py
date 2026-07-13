@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""Template for commands.visual_verifier — copy and adapt per product.
+"""Deterministic template for ``commands.visual_verifier``.
 
-FullAgent's reviewer is a text-only Claude call: it reads the diff, plan, and
-architecture.md, but it has never actually rendered a page. That's exactly how
-a real bug slipped through once already — a CSS rule that tied in specificity
-with a `[hidden]` toggle and left a loading skeleton stuck on screen forever,
-while the underlying DOM/data were completely correct. A text diff read alone
-cannot catch that; only actually loading the page can.
+Browser evidence is revision-specific and fail-closed. This script exercises
+desktop and mobile viewports, records console/network failures, and emits the
+same report contract enforced by FullAgent's visual evidence validator.
 
 This script starts the product's dev server, visits a list of pages with a
 real browser (Playwright), and writes a markdown report — console errors,
-failed requests, and a screenshot per page — to {visual_report_file}. Wire it
-into fullagent.json as commands.visual_verifier; it only runs when a diff
-touches frontend files (fullagent.py's touches_frontend check) and never
-blocks the run by itself. The reviewer prompt reads VISUAL_REPORT and treats
-a broken render as blocking feedback.
+failed requests, and screenshots — to ``{visual_report_file}``. Wire it into
+``fullagent.json`` as ``commands.visual_verifier``. Frontend approval is
+blocked unless the report is complete and ends in ``VISUAL_APPROVED``.
 
 Requirements: `pip install playwright && playwright install chromium`
 
@@ -26,6 +21,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -62,7 +60,7 @@ def main() -> int:
         from playwright.sync_api import sync_playwright
     except ImportError:
         report_file.write_text(
-            "# Visual Report\n\nSKIPPED: playwright is not installed in this "
+            "# Visual Report\n\nVISUAL_BLOCKED\n\nPlaywright is not installed in this "
             "environment. Run `pip install playwright && playwright install "
             "chromium` to enable real browser verification.\n",
             encoding="utf-8",
@@ -73,48 +71,91 @@ def main() -> int:
         args.start, shell=True, cwd=worktree, start_new_session=True,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    sections = ["# Visual Report", ""]
+    revision = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=worktree, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout.strip() or "unknown"
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "HEAD"], cwd=worktree,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout
+    fingerprint = hashlib.sha256(diff).hexdigest()
+    sections = [
+        "# Visual Report", "", "## Revision", "", f"- HEAD: `{revision}`",
+        f"- Fingerprint: {fingerprint}",
+        "", "## Runtime", "", f"- Start: `{args.start}`",
+        f"- URL: `http://localhost:{args.port}`", "",
+    ]
+    blocking: list[str] = []
     try:
         if not wait_for_port(args.port):
-            sections.append(f"FAILED: dev server never came up on port {args.port}.")
+            sections.extend([
+                "VISUAL_BLOCKED", "",
+                f"Dev server never came up on port {args.port}.",
+            ])
             report_file.write_text("\n".join(sections), encoding="utf-8")
             return 1
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
-            for path in args.path:
-                # A fresh page per path keeps each path's console/request
-                # listeners scoped to that navigation only.
-                page = browser.new_page()
-                console_errors: list[str] = []
-                failed_requests: list[str] = []
-                page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-                page.on("requestfailed", lambda req: failed_requests.append(f"{req.method} {req.url}"))
-                url = f"http://localhost:{args.port}{path}"
-                sections.append(f"## {path}")
-                try:
-                    page.goto(url, wait_until="networkidle", timeout=15000)
-                    screenshot_path = screenshots_dir / f"{path.strip('/').replace('/', '_') or 'root'}.png"
-                    page.screenshot(path=str(screenshot_path))
-                    sections.append(f"- Screenshot: `{screenshot_path}`")
-                    sections.append(f"- Console errors: {console_errors or 'none'}")
-                    sections.append(f"- Failed requests: {failed_requests or 'none'}")
-                except Exception as exc:  # noqa: BLE001 - report, don't crash the run
-                    sections.append(f"- FAILED to load: {exc}")
-                finally:
-                    page.close()
-                sections.append("")
+            evidence: dict[str, list[str]] = {"Desktop": [], "Mobile": []}
+            viewports = {
+                "Desktop": {"width": 1440, "height": 900},
+                "Mobile": {"width": 390, "height": 844},
+            }
+            for label, viewport in viewports.items():
+                for path in args.path:
+                    page = browser.new_page(viewport=viewport)
+                    console_errors: list[str] = []
+                    failed_requests: list[str] = []
+                    page.on(
+                        "console",
+                        lambda msg: console_errors.append(msg.text)
+                        if msg.type == "error" else None,
+                    )
+                    page.on(
+                        "requestfailed",
+                        lambda req: failed_requests.append(f"{req.method} {req.url}"),
+                    )
+                    url = f"http://localhost:{args.port}{path}"
+                    try:
+                        page.goto(url, wait_until="networkidle", timeout=15000)
+                        stem = path.strip('/').replace('/', '_') or 'root'
+                        screenshot_path = screenshots_dir / f"{label.lower()}-{stem}.png"
+                        page.screenshot(path=str(screenshot_path))
+                        evidence[label].extend([
+                            f"- Viewport: {viewport['width']}x{viewport['height']}",
+                            f"- Path: `{path}`",
+                            f"- Screenshot: {screenshot_path.resolve()}",
+                        ])
+                        blocking.extend(console_errors)
+                        blocking.extend(failed_requests)
+                    except Exception as exc:  # noqa: BLE001 - report, don't crash the run
+                        blocking.append(f"{label} {path}: {exc}")
+                    finally:
+                        page.close()
             browser.close()
+            sections.extend(["## Desktop Evidence", "", *evidence["Desktop"], ""])
+            sections.extend(["## Mobile Evidence", "", *evidence["Mobile"], ""])
+            sections.extend([
+                "## State Coverage", "",
+                "- Base success/navigation states loaded for every configured path.",
+                "- Add product-specific loading, empty, error, validation, and modal interactions here.",
+                "", "## Accessibility And Motion", "",
+                "- Add product-specific keyboard, focus, label, and reduced-motion assertions here.",
+                "", "## Console And Network", "",
+                *( [f"- {item}" for item in blocking] if blocking else ["none"] ),
+                "",
+            ])
     finally:
-        import os
-        import signal
         try:
             os.killpg(os.getpgid(server.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
 
-    report_file.write_text("\n".join(sections), encoding="utf-8")
-    return 0
+    sections.append("VISUAL_FAILED" if blocking else "VISUAL_APPROVED")
+    report_file.write_text("\n".join(sections) + "\n", encoding="utf-8")
+    return 1 if blocking else 0
 
 
 if __name__ == "__main__":

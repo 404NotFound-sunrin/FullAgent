@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Stream labelled prompt files without expanding them into shell arguments."""
+"""Stream labelled prompt inputs without expanding large files in the shell.
+
+Values prefixed with ``literal:`` are emitted directly; all other values are
+treated as file paths. Literal inputs are intended for short validated values
+such as a revision fingerprint.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +17,11 @@ def main() -> int:
         print("usage: render_prompt.py LABEL FILE [LABEL FILE ...]", file=sys.stderr)
         return 2
     for label, filename in zip(sys.argv[1::2], sys.argv[2::2]):
-        path = Path(filename)
-        text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+        if filename.startswith("literal:"):
+            text = filename.removeprefix("literal:")
+        else:
+            path = Path(filename)
+            text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
         try:
             print(f"\n\n{label}:\n{text}", end="")
         except BrokenPipeError:

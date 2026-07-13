@@ -16,6 +16,8 @@ Write a concise Markdown plan with these sections:
 4. Implementation steps
 5. Test strategy
 6. Reviewer checklist
+7. Acceptance matrix: criterion, implementation owner, automated evidence,
+   browser/manual evidence, and blocking failure state
 
 # Rules
 
@@ -34,3 +36,15 @@ Write a concise Markdown plan with these sections:
 - Test strategy must include how to verify the change is visible and usable
   end-to-end (which page/URL to check, which states to look at), not only
   which automated tests to run.
+- Every implementation step must end in an observable checkpoint. Sequence the
+  plan so the worktree remains runnable after each vertical slice.
+- Name setup, seed-data, migration, and startup work needed for a reviewer to
+  reproduce the main journey. “Works in code” without a runnable path is incomplete.
+
+## Related Workflow Nodes
+
+- [Brainstormer](claude-brainstormer.md)
+- [Architect](claude-architect.md)
+- [Test writer](codex-test-writer.md)
+- [Claude reviewer](claude-reviewer.md)
+- [Brief template](../templates/brief.md)

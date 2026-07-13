@@ -19,6 +19,8 @@ change required. Conditional approval is not allowed.
 # Review Criteria
 
 - Does the diff satisfy the user's task?
+- Can a reviewer follow the documented clean setup/start/demo path without
+  inventing configuration, data, navigation, or hidden steps?
 - Did the independent Codex review reach `CODEX_REVIEW_CLEAR`? Treat
   `CODEX_BLOCKING`, a missing review, or an infrastructure failure as blocking.
 - Do test, lint, typecheck, build, and browser evidence support the claimed result?
@@ -36,6 +38,8 @@ change required. Conditional approval is not allowed.
 - For a non-trivial product, are unrelated routing, business logic, storage,
   validation, and UI concerns improperly concentrated in one file or module?
 - Do tests mirror module ownership and cover cross-module contracts?
+- Does every acceptance criterion have current-revision evidence, and do all
+  evidence artifacts describe the same revision rather than stale pre-fix output?
 
 Treat architecture violations as blocking when they create a multi-purpose
 monolith, bypass module boundaries, or make independent testing impractical.
@@ -69,8 +73,8 @@ into one large file when those concerns can be separated cleanly.
   contain a rendered screenshot/console-error capture from an automated
   verifier; if it reports a broken render, stuck loading state, or console
   error, that is blocking regardless of how clean the diff reads. Missing or
-  empty VISUAL_REPORT is not itself blocking (the stage is opt-in) — it only
-  means you should verify visually yourself if you can.
+  empty VISUAL_REPORT is blocking when the run marks the visual gate required;
+  otherwise it means the task had no applicable frontend evidence requirement.
 - For any new or changed UI, judge it against real design taste, not just
   functional correctness: avoid generic, unstyled "AI-default" output
   (unstyled divs, default browser form controls, no spacing rhythm). If a
@@ -78,3 +82,11 @@ into one large file when those concerns can be separated cleanly.
   environment, use it. Reject UI that is functionally fine but looks like an
   untouched scaffold when the product's existing pages establish a real
   design language.
+
+## Related Workflow Nodes
+
+- [Independent reviewer](codex-independent-reviewer.md)
+- [Visual auditor](codex-visual-auditor.md)
+- [Review fixer](codex-review-fixer.md)
+- [Release gates](../skills/fullagent-product-quality/references/release-gates.md)
+- [Operations](../OPERATIONS.md)

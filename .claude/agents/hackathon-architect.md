@@ -17,5 +17,14 @@ Return:
 4. Dependencies and setup risks
 5. Implementation sequence
 6. Rollback plan
+7. Clean startup, configuration, seed data, and external dependency failure behavior
+8. Acceptance criterion to module/test ownership map
 
 Avoid speculative abstractions. Optimize for a demo that works reliably by morning.
+
+## Related Workflow Nodes
+
+- [Product lead](hackathon-product-lead.md)
+- [Test lead](hackathon-test-lead.md)
+- [Codex bridge](codex-bridge.md)
+- [Architecture guide](../../ARCHITECTURE.md)

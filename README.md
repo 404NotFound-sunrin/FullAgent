@@ -1,5 +1,7 @@
 # FullAgent
 
+> Obsidian navigation: [FullAgent Knowledge Map](DOCUMENTATION.md)
+
 FullAgent is a local Claude + Codex collaboration orchestrator. The FullAgent
 repository is only the control plane; generated products always live in a
 separate Git repository.
@@ -11,12 +13,12 @@ separate Git repository.
 4. Design project modules, boundaries, and directory ownership
 5. Inject Codex quality context into the product `AGENTS.md`
 6. Execute the plan
-7. Run TDD-style tests and fixer loops
+7. Run TDD-style tests and bounded root-cause fixer loops
 8. Run lint, typecheck, production-build, and static safety gates
-9. Exercise frontend changes in a real browser at desktop and mobile sizes
-10. Run an independent read-only Codex product review
-11. Request Claude's final code, visual, backend, security, and modularity review
-12. Finish the branch, report, and optionally commit or PR
+9. Enter a closed acceptance loop: refresh browser evidence, run independent
+   Codex review, request Claude's decision, repair every blocking source, and
+   re-run all affected gates against the new revision
+10. Finish the branch with explicit blockers or approval, then optionally commit or PR
 
 It treats Claude and Codex as separate collaborators working through the same
 run directory and git worktree:
@@ -49,6 +51,13 @@ writable, Implementer must produce meaningful source changes, at least one
 discovered test suite must execute, and Reviewer approval must contain an exact
 standalone `APPROVED` line. Empty implementations, missing tests, negative
 review wording, and unresolved integration seams cannot become approved runs.
+Transient CLI/network/time-out failures are retried with bounded backoff. A
+normal product, test, or review failure is never disguised as infrastructure
+and is sent through the appropriate repair loop instead.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for state transitions and evidence
+ownership, and [OPERATIONS.md](OPERATIONS.md) for preflight, failure diagnosis,
+and overnight-run recovery.
 
 ## Setup
 
@@ -62,8 +71,25 @@ git commit -m "Initial FullAgent scaffold"
 
 Then edit `fullagent.json` so each command matches the CLIs you actually use.
 The default example assumes `claude`, `codex`, `npm`, and `gh` are available.
-The bundled config uses Claude Sonnet low effort for Claude stages and Codex
-`gpt-5.4` low reasoning effort for Codex stages.
+The bundled quality profile uses Claude Sonnet at medium effort for product
+reasoning and Codex `gpt-5.4` at high reasoning effort for implementation,
+repair, visual verification, and review. Override these per run when latency
+or cost matters more than the default completion quality.
+
+Default models live in `fullagent.json`:
+
+```json
+"models": {
+  "claude": {"name": "sonnet", "effort": "medium"},
+  "codex": {"name": "gpt-5.4", "effort": "high"}
+}
+```
+
+The PM dashboard's **새 작업** screen lets you select both model names and
+effort levels per run. The selection is passed as a run-only override and does
+not rewrite `fullagent.json`. Arena candidates and shard workers inherit the
+same selection. CLI runs can use `--claude-model`, `--claude-effort`,
+`--codex-model`, and `--codex-effort` directly.
 
 Run a preflight before sleeping:
 
@@ -215,12 +241,14 @@ User
       -> Codex AGENTS.md Context
       -> Codex Test Writer
       -> Codex Implementer
-      -> Test Runner
-      -> Codex Fixer
-      -> Visual Verifier
-      -> Codex Independent Reviewer
-      -> Claude Reviewer
-      -> Codex Review Fixer
+      -> [Test Runner <-> Codex Fixer]
+      -> [Static Gates <-> Codex Fixer]
+      -> Acceptance Revision
+           -> Visual Verifier
+           -> Codex Independent Reviewer
+           -> Claude Reviewer
+           -> Codex Review Fixer
+           -> tests + static gates + fresh Acceptance Revision
       -> Commit / PR
 ```
 
@@ -241,12 +269,16 @@ The intended use is:
 3. Claude turns it into assumptions, plan, and review gates.
 4. Codex writes tests, implements, and fixes failures.
 5. Claude reviews the final diff.
-6. If review fails, Codex applies review feedback, tests again, and asks for review again.
+6. If any visual, independent-review, or Claude-review gate fails, Codex receives
+   all three reports, repairs the latest revision, and FullAgent refreshes tests,
+   static gates, browser evidence, and both reviews.
 7. In the morning, humans open `index.html`, check `report.md`, and decide whether to demo, commit, or PR.
 
-`max_fix_attempts` controls test repair loops. `max_review_attempts` controls
-review feedback loops. Keep both finite so an overnight run fails with a useful
-report instead of spinning forever.
+`max_fix_attempts` controls deterministic repair loops. `max_review_attempts`
+controls complete acceptance-loop revisions. `max_stage_retries` is only for
+transient command infrastructure failures such as timeouts, rate limits, and
+HTTP 502/503/504 responses. Keep all finite so an overnight run ends with a
+useful blocker report instead of spinning forever.
 
 ## Arena Mode (parallel candidates)
 
@@ -305,25 +337,28 @@ included. `max_question_rounds` caps the back-and-forth per stage. Leave
 `commands.answerer` empty to disable the loop entirely.
 
 `default_timeout_seconds` and `stage_timeouts` prevent stalled Claude, Codex, or
-test commands from hanging indefinitely. Timed-out stages write logs and still
-produce a report.
+test commands from hanging indefinitely. Timed-out and recognized transient
+stages are retried up to `max_stage_retries`; every attempt remains in the
+stage log. Exhausted retries produce an explicit pipeline error in `state.json`
+and `report.md`.
 
 ## Visual Verification
 
-Claude Reviewer only reads the diff, plan, and architecture.md — it has never
-actually rendered a page. That is exactly how a real bug shipped once: a CSS
-rule tied in specificity with a `[hidden]` toggle and left a loading skeleton
-stuck on screen forever, while the DOM and API underneath were completely
-correct. A text-only review cannot catch that class of bug.
+Text-only review cannot reliably detect rendered-state bugs such as a CSS rule
+that leaves a loading skeleton stuck on screen while the DOM and API are
+otherwise correct. FullAgent therefore treats browser evidence as revision
+specific, not as a one-time implementation artifact.
 
-The default command runs a Codex Visual Auditor after tests and deterministic
-quality gates whenever the diff touches frontend files (`.html`, `.css`,
+For every acceptance-loop revision, the default command runs a Codex Visual
+Auditor after tests and deterministic quality gates whenever the diff touches
+frontend files (`.html`, `.css`,
 `.js`/`.jsx`/`.ts`/`.tsx`, `.vue`, `.svelte`). The auditor starts the product,
 uses the available browser capability, checks desktop/mobile journeys,
 interaction states, accessibility, console/network failures, and motion, then
 writes `visual_report.md`. Missing browser evidence is fail-closed: Claude
 Reviewer cannot approve the run unless the report contains a standalone
-`VISUAL_APPROVED` line.
+`VISUAL_APPROVED` line. If a repair changes the frontend, the previous result
+is discarded and desktop/mobile evidence is regenerated before review.
 
 `scripts/visual_verify_example.py` remains available for teams that prefer a
 deterministic project-specific Playwright command instead of the Codex browser
@@ -368,10 +403,15 @@ Command values in `fullagent.json` can use these placeholders:
 - `{task_file}`
 - `{brainstorm_file}`
 - `{plan_file}`
+- `{architecture_file}`
 - `{test_plan_file}`
 - `{diff_file}`
 - `{review_file}`
 - `{visual_report_file}`
+- `{visual_screenshots_dir}`
+- `{revision_fingerprint}` (SHA-256 of the exact uncommitted diff under visual review)
+- `{codex_review_file}`
+- `{tester_log_file}`
 - `{quality_gate_log_file}`
 - `{product_quality_skill}`
 - `{frontend_quality_reference}`
@@ -393,6 +433,8 @@ Command values in `fullagent.json` can use these placeholders:
 - `{quoted_title}`
 - `{run_id}`
 - `{branch}`
+- `{claude_model}` / `{claude_effort}`
+- `{codex_model}` / `{codex_effort}`
 - `{attempt}` for the fixer stage
 
 Commands run inside the generated worktree. Paths are shell-quoted where needed.
@@ -400,10 +442,11 @@ Commands run inside the generated worktree. Paths are shell-quoted where needed.
 ## Approval
 
 Reviewer approval is controlled by `approval_pattern` in `fullagent.json`.
-The default accepts either `APPROVED` or `승인`.
+The default accepts only an exact standalone `APPROVED` line.
 
-If the reviewer command exits successfully but does not emit an approval token,
-the run finishes as `review_rejected` and still writes a report and dashboard.
+Approval also requires current-revision visual evidence when applicable and a
+current-revision `CODEX_REVIEW_CLEAR`. If any condition is missing, the repair
+loop continues until its bound; the final report names each unresolved gate.
 
 ## Notes
 
@@ -412,3 +455,10 @@ the run finishes as `review_rejected` and still writes a report and dashboard.
 - FullAgent does not commit unless `--commit` is passed.
 - FullAgent does not create a PR unless `--pr` is passed.
 - Generated run artifacts are ignored by git through `.gitignore`.
+
+## Related Notes
+
+- [Knowledge map](DOCUMENTATION.md)
+- [Architecture](ARCHITECTURE.md)
+- [Operations](OPERATIONS.md)
+- [Hackathon team workflow](teams/hackathon-claude-codex.md)

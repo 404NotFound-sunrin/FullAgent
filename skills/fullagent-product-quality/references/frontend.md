@@ -19,3 +19,14 @@
 - Use semantic HTML, programmatic labels, keyboard operation, visible focus, sensible focus transfer, and announced async/error feedback.
 - Verify contrast and do not communicate priority or status by color alone.
 - Test at minimum one desktop and one mobile viewport in a real browser. Inspect console errors, failed requests, clipping, overlap, and blank regions.
+- Regenerate browser evidence after any UI repair. Record the tested revision,
+  viewport, URL, interaction, and screenshot path so stale evidence is obvious.
+- Verify the documented clean-start journey, not only a development session
+  that already contains hidden state, cached data, or a signed-in user.
+
+## Related Notes
+
+- [Product quality skill](../SKILL.md)
+- [Design template](../../../templates/design.md)
+- [Visual auditor](../../../prompts/codex-visual-auditor.md)
+- [Release gates](release-gates.md)

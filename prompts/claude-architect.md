@@ -83,6 +83,20 @@ that has a UI as an incomplete deliverable, not a smaller version of the task.
 7. Test layout
 8. Shard ownership suggestions
 9. Modularity acceptance checks
+10. Runtime and operability: install/start commands, configuration contract,
+    seed/demo data, health signal, and external dependency failure behavior
+11. Acceptance traceability: map each task criterion to owning modules and tests
 
 Be specific enough that implementers can create the directories and files
 without inventing an architecture during coding. Do not edit files.
+Prefer reliable in-repository capabilities over an external dependency when the
+external service is not essential to the requested value. When it is essential,
+define timeouts, bounded retry, fallback/error UX, and a test seam.
+
+## Related Workflow Nodes
+
+- [Planner](claude-planner.md)
+- [Implementer](codex-implementer.md)
+- [Test writer](codex-test-writer.md)
+- [Shard splitter](claude-splitter.md)
+- [Architecture guide](../ARCHITECTURE.md)

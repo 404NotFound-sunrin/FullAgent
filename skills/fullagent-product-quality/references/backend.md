@@ -19,3 +19,15 @@
 - Avoid unbounded queries, N+1 access, blocking work in request paths, and loading entire large datasets into memory.
 - Add timeouts and bounded retries around network dependencies. Surface actionable failures and preserve useful logs without leaking secrets.
 - Test public contracts and module boundaries, not only implementation details.
+- Provide a deterministic local startup path, health/readiness signal where
+  appropriate, documented configuration keys, and seed or fixture data for the
+  primary demo journey.
+- Design retryable mutations to be idempotent and test interrupted/partial work;
+  orchestration or transport retries must not duplicate user-visible effects.
+
+## Related Notes
+
+- [Product quality skill](../SKILL.md)
+- [Architect contract](../../../prompts/claude-architect.md)
+- [Test writer contract](../../../prompts/codex-test-writer.md)
+- [Release gates](release-gates.md)

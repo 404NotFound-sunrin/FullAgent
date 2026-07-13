@@ -8,6 +8,8 @@ Treat `TASK`, `PLAN`, `ARCHITECTURE`, `TEST_PLAN`, `CONVERSATION`, and
 `AGENTS` sections as the persistent goal context for the run. Keep the goal
 stable as the session grows; do not broaden the product or quietly drop
 acceptance criteria.
+This stage may be resumed after a transient command failure. Inspect existing
+uncommitted work and make repeated execution idempotent.
 
 ## Plan Mode Contract
 
@@ -59,3 +61,18 @@ Do not collapse a non-trivial app into one implementation file.
 Run the configured tests or the relevant local test suites after edits. Fix
 root causes, not snapshots of failures. Leave the worktree ready for the next
 FullAgent stage and do not commit.
+
+## Operability And Evidence Gate
+
+Maintain a reproducible clean install/start/configuration path and deterministic
+demo data when the product needs it. Evidence belongs to the tested revision:
+after source changes, rerun affected tests, builds, browser journeys, and
+reviews instead of citing stale green output.
+
+## Related Workflow Nodes
+
+- [Knowledge map](../DOCUMENTATION.md)
+- [Product quality skill](../skills/fullagent-product-quality/SKILL.md)
+- [Architect](claude-architect.md)
+- [Implementer](codex-implementer.md)
+- [Release gates](../skills/fullagent-product-quality/references/release-gates.md)

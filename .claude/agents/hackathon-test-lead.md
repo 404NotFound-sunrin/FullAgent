@@ -17,5 +17,13 @@ Return:
 4. Manual smoke checks
 5. Demo-path checklist
 6. Stop conditions
+7. Acceptance-to-evidence matrix and clean-environment startup check
 
 Prefer focused tests and smoke checks over building a large test harness during a hackathon.
+
+## Related Workflow Nodes
+
+- [Hackathon architect](hackathon-architect.md)
+- [Codex bridge](codex-bridge.md)
+- [Hackathon reviewer](hackathon-reviewer.md)
+- [Release gates](../../skills/fullagent-product-quality/references/release-gates.md)
