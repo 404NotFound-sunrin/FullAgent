@@ -35,7 +35,8 @@ MODEL_EFFORTS = {
 
 # Agent roster mirrors the stages in fullagent.py. `stage` matches the
 # current_stage values written to state.json and the stage frontmatter in
-# messages/*.md.
+# messages/*.md. Owners are defaults; apply_config_roles() overrides them from
+# the `roles` block in fullagent.json so a role swap shows up here too.
 AGENTS = [
     {"stage": "skill_detector", "name": "Skill Detector", "owner": "FullAgent", "desc": "작업 유형 분류"},
     {"stage": "brainstormer", "name": "Brainstormer", "owner": "Claude", "desc": "가정·방향 정리"},
@@ -56,6 +57,29 @@ AGENTS = [
     {"stage": "merge_fixer", "name": "Merge Fixer", "owner": "Codex", "desc": "머지 충돌 해결"},
     {"stage": "integrator", "name": "Integrator", "owner": "Codex", "desc": "샤드 간 통합 배선"},
 ]
+
+
+def apply_config_roles(runs_dir: Path) -> None:
+    """Override AGENTS owners from fullagent.json `roles` (e.g. "Codex Planner"
+    → owner "Codex") so the dashboard follows a role swap without edits here."""
+    repo = repo_root(runs_dir)
+    if repo is None:
+        return
+    config_file = repo / "fullagent.json"
+    if not config_file.exists():
+        return
+    try:
+        roles = json.loads(config_file.read_text(encoding="utf-8")).get("roles")
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(roles, dict):
+        return
+    for agent in AGENTS:
+        role = roles.get(agent["stage"], "")
+        owner = str(role).split(" ", 1)[0] if role else ""
+        if owner in {"Claude", "Codex", "FullAgent"}:
+            agent["owner"] = owner
+
 
 # Canonical pipeline used for progress. Sub-stages map onto it via ALIAS.
 PIPELINE = [
@@ -134,7 +158,7 @@ ARTIFACT_FILES = [
     ("conversation.md", "에이전트 대화"),
     ("test-plan.md", "테스트 플랜"),
     ("visual_report.md", "시각 검증"),
-    ("codex-review.md", "Codex 독립 리뷰"),
+    ("codex-review.md", "독립 리뷰"),
     ("questions.md", "질문"),
     ("answers.md", "답변"),
     ("candidates.md", "아레나 후보"),
@@ -466,12 +490,12 @@ def seed_demo(demo_dir: Path) -> None:
         },
         [
             (95, "skill_detector", "FullAgent Skill Detector", "Skills Detected"),
-            (90, "brainstormer", "Claude Brainstormer", "Stage Finished"),
-            (80, "planner", "Claude Planner", "Stage Finished"),
-            (60, "test_writer", "Codex Test Writer", "Stage Finished"),
-            (25, "implementer", "Codex Implementer", "Stage Started"),
-            (2, "implementer", "Codex Implementer", "Questions Raised: Round 1"),
-            (1, "answerer", "Claude Answerer", "Stage Started"),
+            (90, "brainstormer", "Codex Brainstormer", "Stage Finished"),
+            (80, "planner", "Codex Planner", "Stage Finished"),
+            (60, "test_writer", "Claude Test Writer", "Stage Finished"),
+            (25, "implementer", "Claude Implementer", "Stage Started"),
+            (2, "implementer", "Claude Implementer", "Questions Raised: Round 1"),
+            (1, "answerer", "Codex Answerer", "Stage Started"),
         ],
     )
     write_run(
@@ -482,10 +506,10 @@ def seed_demo(demo_dir: Path) -> None:
         140,
         {"detected_skills": ["backend"], "test_attempt": 1, "review_attempt": 1},
         [
-            (300, "planner", "Claude Planner", "Stage Finished"),
-            (220, "implementer", "Codex Implementer", "Stage Finished"),
+            (300, "planner", "Codex Planner", "Stage Finished"),
+            (220, "implementer", "Claude Implementer", "Stage Finished"),
             (180, "tester", "Test Runner", "Tests Passed"),
-            (150, "reviewer", "Claude Reviewer", "Review Approved"),
+            (150, "reviewer", "Codex Reviewer", "Review Approved"),
             (140, "orchestrator", "FullAgent", "Report Written"),
         ],
     )
@@ -503,12 +527,12 @@ def seed_demo(demo_dir: Path) -> None:
             "review_fix_attempt": 2,
         },
         [
-            (600, "planner", "Claude Planner", "Stage Finished"),
-            (540, "implementer", "Codex Implementer", "Stage Finished"),
+            (600, "planner", "Codex Planner", "Stage Finished"),
+            (540, "implementer", "Claude Implementer", "Stage Finished"),
             (500, "tester", "Test Runner", "Tests Passed"),
-            (470, "reviewer", "Claude Reviewer", "Review Needs Work"),
-            (450, "review_fixer", "Codex Review Fixer", "Stage Finished"),
-            (420, "reviewer", "Claude Reviewer", "Review Needs Work"),
+            (470, "reviewer", "Codex Reviewer", "Review Needs Work"),
+            (450, "review_fixer", "Claude Review Fixer", "Stage Finished"),
+            (420, "reviewer", "Codex Reviewer", "Review Needs Work"),
         ],
     )
 
@@ -739,7 +763,7 @@ const STAGE_LABEL = {
   planner: "계획", architect: "모듈 설계", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
   fixer: "수리", diff: "diff 생성", reviewer: "리뷰", review_fixer: "리뷰 반영",
   quality_gate: "린트·타입·빌드 검증", visual_verifier: "브라우저 UI·모션 검증",
-  codex_reviewer: "Codex 독립 리뷰",
+  codex_reviewer: "독립 리뷰",
   arena: "아레나 병렬 실행", judge: "심사",
   splitter: "샤드 분할", shard: "샤드 병렬 실행", merge: "통합 머지", merge_fixer: "충돌 해결",
   integrator: "통합 배선",
@@ -1183,6 +1207,7 @@ def main() -> int:
         seed_demo(runs_dir)
     else:
         runs_dir = Path(args.runs_dir).resolve()
+        apply_config_roles(runs_dir)
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(runs_dir))
     print(f"FullAgent PM dashboard: http://127.0.0.1:{args.port} (runs: {runs_dir})")
