@@ -36,14 +36,19 @@ DEFAULT_CONFIG = {
     "stage_timeouts": {},
     "child_process_timeout_seconds": 14400,
     "approval_pattern": "(?im)^\\s*APPROVED\\s*$",
+    "visual_approval_pattern": "(?im)^\\s*VISUAL_APPROVED\\s*$",
+    "codex_review_clear_pattern": "(?im)^\\s*CODEX_REVIEW_CLEAR\\s*$",
     "question_pattern": "(?im)^\\s*QUESTION:\\s*(.+)$",
     "codex_quality": {
         "enabled": True,
         "write_agents_md": True,
         "use_image_inputs": True,
-        "agent_skills": ["frontend-skill", "taste-skill", "stop-slop"],
+        "agent_skills": [
+            "fullagent-product-quality", "frontend-design", "taste-skill", "stop-slop",
+        ],
         "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
         "frontend_visual_checks": True,
+        "independent_review": False,
     },
     "commands": {
         "skill_detector": "",
@@ -57,7 +62,9 @@ DEFAULT_CONFIG = {
         "fixer": "",
         "reviewer": "",
         "review_fixer": "",
+        "quality_gate": "",
         "visual_verifier": "",
+        "codex_reviewer": "",
         "judge": "",
         "splitter": "",
         "merge_fixer": "",
@@ -82,7 +89,9 @@ DEFAULT_CONFIG = {
         "fixer": "Codex Fixer",
         "reviewer": "Claude Reviewer",
         "review_fixer": "Codex Review Fixer",
-        "visual_verifier": "Visual Verifier",
+        "quality_gate": "Release Quality Gate",
+        "visual_verifier": "Codex Visual Auditor",
+        "codex_reviewer": "Codex Independent Reviewer",
         "judge": "Claude Judge",
         "splitter": "Claude Splitter",
         "merge_fixer": "Codex Merge Fixer",
@@ -247,6 +256,9 @@ def main() -> int:
             )
             return finish(ctx, status, config, args)
         snapshot_worktree(ctx, "05-green")
+
+        if not run_quality_gates_with_fixes(ctx, config):
+            return finish(ctx, "quality_failed", config, args)
 
         run_visual_verifier(ctx, config)
 
@@ -459,6 +471,8 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
     for prompt in [
         "skill-detector.md",
         "codex-quality.md",
+        "codex-visual-auditor.md",
+        "codex-independent-reviewer.md",
         "claude-brainstormer.md",
         "claude-planner.md",
         "claude-architect.md",
@@ -480,6 +494,19 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
     for stage in required_stages(argparse.Namespace(commit=False, pr=False)):
         command = commands.get(stage, "")
         checks.append((f"command {stage}", bool(command), f"set commands.{stage} in fullagent.json"))
+    quality = codex_quality_config(config)
+    if codex_quality_enabled(config) and quality.get("frontend_visual_checks", True):
+        checks.append((
+            "command visual_verifier",
+            bool(commands.get("visual_verifier")),
+            "frontend visual checks are enabled but commands.visual_verifier is empty",
+        ))
+    if codex_quality_enabled(config) and quality.get("independent_review", False):
+        checks.append((
+            "command codex_reviewer",
+            bool(commands.get("codex_reviewer")),
+            "independent review is enabled but commands.codex_reviewer is empty",
+        ))
 
     try:
         validate_config(config, argparse.Namespace(commit=False, pr=False, dry_run=False))
@@ -537,6 +564,8 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
             "Missing required commands in fullagent.json: " + ", ".join(missing)
         )
     re.compile(config["approval_pattern"])
+    re.compile(config["visual_approval_pattern"])
+    re.compile(config["codex_review_clear_pattern"])
     re.compile(config["question_pattern"])
     # Attempt/round counters may legitimately be 0 (no retries allowed); only
     # timeouts must be strictly positive.
@@ -567,7 +596,10 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
         value = quality.get(field, [])
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             bad_quality.append(f"codex_quality.{field}={value!r} (must be a list of strings)")
-    for field in ("enabled", "write_agents_md", "use_image_inputs", "frontend_visual_checks"):
+    for field in (
+        "enabled", "write_agents_md", "use_image_inputs",
+        "frontend_visual_checks", "independent_review",
+    ):
         value = quality.get(field, True)
         if not isinstance(value, bool):
             bad_quality.append(f"codex_quality.{field}={value!r} (must be true/false)")
@@ -949,7 +981,7 @@ def require_nonempty_artifact(path: Path, stage: str) -> None:
 
 
 def changed_files(ctx: RunContext, base: str = "HEAD") -> list[str]:
-    result = subprocess.run(
+    changed = subprocess.run(
         ["git", "diff", "--name-only", base],
         cwd=ctx.worktree,
         text=True,
@@ -957,7 +989,20 @@ def changed_files(ctx: RunContext, base: str = "HEAD") -> list[str]:
         stderr=subprocess.PIPE,
         check=True,
     )
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=ctx.worktree,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    return sorted({
+        line.strip()
+        for output in (changed.stdout, untracked.stdout)
+        for line in output.splitlines()
+        if line.strip()
+    })
 
 
 def task_image_paths(ctx: RunContext) -> list[Path]:
@@ -1279,22 +1324,144 @@ def touches_frontend(ctx: RunContext, base: str = "HEAD") -> bool:
     return any(Path(name).suffix.lower() in FRONTEND_SUFFIXES for name in changed_files(ctx, base))
 
 
-def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HEAD") -> None:
-    """Optionally render the actual product (via a project-supplied Playwright/browser
-    script) and hand the reviewer real evidence instead of a text-only diff read. Text
-    review alone cannot catch bugs that only exist visually — e.g. a CSS rule that ties
-    in specificity with a `[hidden]` toggle and keeps a loading skeleton stuck on screen
-    forever while the DOM underneath is completely correct. This stage is opt-in
-    (commands.visual_verifier) and never blocks the run by itself; it only feeds
-    visual_report.md to the reviewer."""
+def run_quality_gates_with_fixes(ctx: RunContext, config: dict[str, Any]) -> bool:
+    """Run deterministic lint/type/build gates and let Codex repair failures."""
+    if not config["commands"].get("quality_gate"):
+        config = {
+            **config,
+            "commands": {
+                **config["commands"],
+                "quality_gate": "python3 {control_repo}/scripts/run_quality_gates.py {worktree}",
+            },
+        }
+    max_attempts = int(config.get("max_fix_attempts", 3))
+    for attempt in range(max_attempts + 1):
+        update_state(ctx, "running", "quality_gate", {"quality_attempt": attempt + 1})
+        result = run_stage("quality_gate", ctx, config, required=True, check=False)
+        if result.returncode == 0:
+            add_message(ctx, "quality_gate", role_name(config, "quality_gate"),
+                        "Quality Gates Passed", result.stdout or "All discovered gates passed.")
+            return True
+        if attempt == max_attempts:
+            add_message(ctx, "quality_gate", role_name(config, "quality_gate"),
+                        "Quality Gates Failed", result.stderr or result.stdout)
+            return False
+        update_state(ctx, "running", "fixer", {"quality_fix_attempt": attempt + 1})
+        run_stage_with_answers(
+            "fixer", ctx, config, required=True,
+            extra={"attempt": f"quality-{attempt + 1}"},
+        )
+        snapshot_worktree(ctx, f"05-quality-fix-{attempt + 1}")
+    return False
+
+
+def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HEAD") -> bool:
+    """Require real browser evidence for frontend changes."""
+    quality = codex_quality_config(config)
+    required = bool(
+        codex_quality_enabled(config)
+        and quality.get("frontend_visual_checks", True)
+        and touches_frontend(ctx, base)
+    )
+    update_state(ctx, "running", "visual_verifier", {"visual_gate_required": required})
+    if not required:
+        update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": True})
+        return True
     if not config["commands"].get("visual_verifier"):
-        return
-    if not touches_frontend(ctx, base):
-        return
+        add_message(
+            ctx, "visual_verifier", role_name(config, "visual_verifier"),
+            "Visual Gate Blocked",
+            "Frontend changed but commands.visual_verifier is not configured.",
+        )
+        update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": False})
+        return False
+    (ctx.run_dir / "visual_screenshots").mkdir(parents=True, exist_ok=True)
     update_state(ctx, "running", "visual_verifier")
-    run_stage("visual_verifier", ctx, config, required=False, check=False)
+    result = run_stage("visual_verifier", ctx, config, required=True, check=False)
     visual_report_file = ctx.run_dir / "visual_report.md"
     capture_artifact_message(ctx, "visual_verifier", config, visual_report_file)
+    report = (
+        visual_report_file.read_text(encoding="utf-8", errors="replace")
+        if visual_report_file.exists() else ""
+    )
+    passed = bool(
+        result.returncode == 0
+        and re.search(config["visual_approval_pattern"], report)
+        and validate_visual_evidence(report, ctx.run_dir / "visual_screenshots")
+    )
+    update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": passed})
+    return passed
+
+
+def validate_visual_evidence(report: str, screenshots_dir: Path) -> bool:
+    required_headings = (
+        "## Runtime",
+        "## Desktop Evidence",
+        "## Mobile Evidence",
+        "## State Coverage",
+        "## Accessibility And Motion",
+        "## Console And Network",
+    )
+    if not all(heading in report for heading in required_headings):
+        return False
+    root = screenshots_dir.resolve()
+    screenshots = []
+    for raw in re.findall(r"(?im)^\s*-\s*Screenshot:\s*(.+?)\s*$", report):
+        candidate = Path(raw.strip().strip("`")).expanduser()
+        try:
+            resolved = candidate.resolve()
+            inside_root = resolved.is_relative_to(root)
+        except (OSError, RuntimeError):
+            inside_root = False
+            resolved = candidate
+        if inside_root and is_plausible_screenshot(resolved):
+            screenshots.append(resolved)
+    return len(set(screenshots)) >= 2
+
+
+def is_plausible_screenshot(path: Path) -> bool:
+    if not path.is_file() or path.suffix.lower() not in IMAGE_ATTACHMENT_SUFFIXES:
+        return False
+    try:
+        if path.stat().st_size < 512:
+            return False
+        with path.open("rb") as stream:
+            header = stream.read(12)
+    except OSError:
+        return False
+    return bool(
+        header.startswith(b"\x89PNG\r\n\x1a\n")
+        or header.startswith(b"\xff\xd8\xff")
+        or header.startswith((b"GIF87a", b"GIF89a"))
+        or (header.startswith(b"RIFF") and header[8:12] == b"WEBP")
+    )
+
+
+def run_codex_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
+    """Run an independent read-only review before Claude's final decision."""
+    required = bool(codex_quality_config(config).get("independent_review", False))
+    update_state(ctx, "running", "codex_reviewer", {"codex_review_required": required})
+    if not required:
+        update_state(ctx, "running", "codex_reviewer", {"codex_review_clear": True})
+        return True
+    if not config["commands"].get("codex_reviewer"):
+        add_message(
+            ctx, "codex_reviewer", role_name(config, "codex_reviewer"),
+            "Independent Review Blocked",
+            "codex_quality.independent_review is enabled but commands.codex_reviewer is missing.",
+        )
+        update_state(ctx, "running", "codex_reviewer", {"codex_review_clear": False})
+        return False
+    result = run_stage("codex_reviewer", ctx, config, required=True, check=False)
+    path = ctx.run_dir / "codex-review.md"
+    capture_artifact_message(ctx, "codex_reviewer", config, path)
+    review = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    clear = bool(
+        result.returncode == 0
+        and re.search(config["codex_review_clear_pattern"], review)
+    )
+    update_state(ctx, "running", "codex_reviewer", {"codex_review_clear": clear})
+    return clear
 
 
 def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
@@ -1319,6 +1486,14 @@ def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
     approved = (
         result.returncode == 0
         and re.search(config["approval_pattern"], review_text) is not None
+        and (
+            not read_state_value(ctx, "visual_gate_required", False)
+            or read_state_value(ctx, "visual_gate_passed", False)
+        )
+        and (
+            not read_state_value(ctx, "codex_review_required", False)
+            or read_state_value(ctx, "codex_review_clear", False)
+        )
     )
     add_message(
         ctx,
@@ -1335,6 +1510,8 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
     for attempt in range(max_attempts + 1):
         update_state(ctx, "running", "diff", {"review_attempt": attempt + 1})
         write_diff(ctx, base=diff_base)
+
+        run_codex_reviewer(ctx, config)
 
         update_state(ctx, "running", "reviewer", {"review_attempt": attempt + 1})
         approved = run_reviewer(ctx, config)
@@ -1364,6 +1541,15 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
                 role_name(config, "review_fixer"),
                 "Review Fix Failed Tests",
                 "Review feedback was applied, but the test/fixer loop could not reach green.",
+            )
+            return False
+        if not run_quality_gates_with_fixes(ctx, config):
+            add_message(
+                ctx,
+                "quality_gate",
+                role_name(config, "quality_gate"),
+                "Review Fix Failed Quality Gates",
+                "Review feedback was applied, but lint/type/build gates did not reach green.",
             )
             return False
         run_visual_verifier(ctx, config, base=diff_base)
@@ -1411,10 +1597,16 @@ def finish(
         f"- Test plan: `{ctx.test_plan_file}`",
         f"- Diff: `{ctx.diff_file}`",
         f"- Review: `{ctx.review_file}`",
+        f"- Independent Codex review: `{ctx.run_dir / 'codex-review.md'}`",
+        f"- Visual evidence: `{ctx.run_dir / 'visual_report.md'}`",
         f"- Snapshots: `{ctx.snapshots_dir}`",
         f"- Dashboard: `{ctx.dashboard_file}`",
         f"- Review attempts: `{read_state_value(ctx, 'review_attempt', 0)}`",
         f"- Test fix attempts: `{read_state_value(ctx, 'fix_attempt', 0)}`",
+        f"- Quality gate attempts: `{read_state_value(ctx, 'quality_attempt', 0)}`",
+        f"- Visual gate required: `{read_state_value(ctx, 'visual_gate_required', False)}`",
+        f"- Visual gate passed: `{read_state_value(ctx, 'visual_gate_passed', False)}`",
+        f"- Independent review clear: `{read_state_value(ctx, 'codex_review_clear', False)}`",
         f"- Review fix attempts: `{read_state_value(ctx, 'review_fix_attempt', 0)}`",
         f"- Commit requested: `{args.commit}`",
         f"- PR requested: `{args.pr}`",
@@ -1944,6 +2136,9 @@ def run_shards(
     if not tests_ok:
         report_shards(ctx, repo, results, integrated_branch, "tests_failed", base_sha)
         return 1
+    if not run_quality_gates_with_fixes(integration_ctx, config):
+        report_shards(ctx, repo, results, integrated_branch, "quality_failed", base_sha)
+        return 1
     run_visual_verifier(integration_ctx, config, base=base_sha)
     approved = run_review_loop(integration_ctx, config, diff_base=base_sha)
     status = "approved" if approved else "review_rejected"
@@ -2115,7 +2310,10 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "diff_file": shlex.quote(str(ctx.diff_file)),
         "review_file": shlex.quote(str(ctx.review_file)),
         "visual_report_file": shlex.quote(str(ctx.run_dir / "visual_report.md")),
+        "visual_screenshots_dir": shlex.quote(str(ctx.run_dir / "visual_screenshots")),
+        "codex_review_file": shlex.quote(str(ctx.run_dir / "codex-review.md")),
         "tester_log_file": shlex.quote(str(ctx.run_dir / "tester.log")),
+        "quality_gate_log_file": shlex.quote(str(ctx.run_dir / "quality_gate.log")),
         "report_file": shlex.quote(str(ctx.report_file)),
         "questions_file": shlex.quote(str(ctx.run_dir / "questions.md")),
         "answers_file": shlex.quote(str(ctx.run_dir / "answers.md")),
@@ -2125,6 +2323,12 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
         "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
         "codex_quality_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-quality.md")),
+        "product_quality_skill": shlex.quote(str(ctx.control_repo / "skills" / "fullagent-product-quality" / "SKILL.md")),
+        "frontend_quality_reference": shlex.quote(str(ctx.control_repo / "skills" / "fullagent-product-quality" / "references" / "frontend.md")),
+        "backend_quality_reference": shlex.quote(str(ctx.control_repo / "skills" / "fullagent-product-quality" / "references" / "backend.md")),
+        "release_gates_reference": shlex.quote(str(ctx.control_repo / "skills" / "fullagent-product-quality" / "references" / "release-gates.md")),
+        "visual_auditor_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-visual-auditor.md")),
+        "codex_reviewer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-independent-reviewer.md")),
         "codex_image_args": image_args,
         "skill_detector_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "skill-detector.md")),
         "brainstormer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-brainstormer.md")),

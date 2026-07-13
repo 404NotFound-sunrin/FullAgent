@@ -12,8 +12,11 @@ separate Git repository.
 5. Inject Codex quality context into the product `AGENTS.md`
 6. Execute the plan
 7. Run TDD-style tests and fixer loops
-8. Request code, visual, and modularity review
-9. Finish the branch, report, and optionally commit or PR
+8. Run lint, typecheck, production-build, and static safety gates
+9. Exercise frontend changes in a real browser at desktop and mobile sizes
+10. Run an independent read-only Codex product review
+11. Request Claude's final code, visual, backend, security, and modularity review
+12. Finish the branch, report, and optionally commit or PR
 
 It treats Claude and Codex as separate collaborators working through the same
 run directory and git worktree:
@@ -29,6 +32,7 @@ run directory and git worktree:
 - FullAgent writes a managed Codex quality block into product `AGENTS.md`
 - Test Runner executes the configured test command
 - Codex Fixer repairs failing tests until the retry limit is reached
+- Codex Independent Reviewer audits the final diff without editing it
 - Claude Reviewer approves or blocks the diff
 - FullAgent records state, messages, logs, autosave snapshots, diff, review, and a dashboard
 
@@ -79,9 +83,10 @@ instead of relying on an interactive chat staying on track:
   module map before Codex edits files. Codex also receives a
   `CODEX_QUALITY_PROFILE` prompt that tells it to inspect, plan, implement,
   and verify.
-- Agent Skills: `codex_quality.agent_skills` defaults to `frontend-skill`,
-  `taste-skill`, and `stop-slop`. If those skills are installed, Codex is
-  instructed to use them; if not, the same quality rules are enforced inline.
+- Product quality skill: `skills/fullagent-product-quality/` is bundled with
+  FullAgent and injected into test writing, implementation, fixing, and visual
+  audit stages. It routes agents to focused frontend/motion/accessibility,
+  backend/security/performance, and release-gate references.
 - Claude stages use the same skills: the architect prompt invokes
   `taste-skill`/`frontend-design` (when installed) to write a binding design
   direction into `architecture.md`, and the reviewer prompt uses them to
@@ -92,9 +97,15 @@ instead of relying on an interactive chat staying on track:
 - Visual input: when `--design` points at an image file, FullAgent records the
   image in `task.md` and passes it to Codex stages with `codex exec --image`
   through the `{codex_image_args}` command placeholder.
-- Visual verification: `commands.visual_verifier` is optional, but when set it
-  runs after green tests for frontend diffs and feeds `visual_report.md` into
-  Claude Reviewer.
+- Release verification: `scripts/run_quality_gates.py` automatically executes
+  configured lint, typecheck/check, production build, Python compile, and
+  unresolved-merge-marker checks after tests.
+- Visual verification: frontend diffs require a configured Codex visual
+  auditor. It must start and exercise the app in a real browser and end with
+  `VISUAL_APPROVED`; blocked or failed browser evidence prevents approval.
+- Review consensus: the read-only Codex review must end with
+  `CODEX_REVIEW_CLEAR`, then Claude independently decides whether the complete
+  evidence supports `APPROVED`. FullAgent requires both tokens.
 
 Relevant config:
 
@@ -103,9 +114,10 @@ Relevant config:
   "enabled": true,
   "write_agents_md": true,
   "use_image_inputs": true,
-  "agent_skills": ["frontend-skill", "taste-skill", "stop-slop"],
+  "agent_skills": ["fullagent-product-quality", "frontend-design", "taste-skill", "stop-slop"],
   "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
-  "frontend_visual_checks": true
+  "frontend_visual_checks": true,
+  "independent_review": true
 }
 ```
 
@@ -169,6 +181,8 @@ Each run writes artifacts under `runs/<run-id>/`:
 - generated or updated product `AGENTS.md` inside the run worktree
 - `conversation.md` (created when agents need to consult each other)
 - `test-plan.md`
+- `visual_report.md` and `visual_screenshots/`
+- `codex-review.md`
 - `state.json`
 - `index.html`
 - `messages/*.md`
@@ -203,7 +217,8 @@ User
       -> Codex Implementer
       -> Test Runner
       -> Codex Fixer
-      -> Visual Verifier (optional)
+      -> Visual Verifier
+      -> Codex Independent Reviewer
       -> Claude Reviewer
       -> Codex Review Fixer
       -> Commit / PR
@@ -293,7 +308,7 @@ included. `max_question_rounds` caps the back-and-forth per stage. Leave
 test commands from hanging indefinitely. Timed-out stages write logs and still
 produce a report.
 
-## Visual Verification (optional)
+## Visual Verification
 
 Claude Reviewer only reads the diff, plan, and architecture.md — it has never
 actually rendered a page. That is exactly how a real bug shipped once: a CSS
@@ -301,14 +316,18 @@ rule tied in specificity with a `[hidden]` toggle and left a loading skeleton
 stuck on screen forever, while the DOM and API underneath were completely
 correct. A text-only review cannot catch that class of bug.
 
-Set `commands.visual_verifier` to a script that starts the product's dev
-server, visits the changed pages with a real browser, and writes
-`visual_report.md` — see `scripts/visual_verify_example.py` for a Playwright
-based template (`pip install playwright && playwright install chromium`).
-The stage only runs when a diff touches frontend files (`.html`, `.css`,
-`.js`/`.jsx`/`.ts`/`.tsx`, `.vue`, `.svelte`), never blocks the run by itself,
-and its report is handed to Claude Reviewer as `VISUAL_REPORT`. Leave
-`commands.visual_verifier` empty (the default) to skip it entirely.
+The default command runs a Codex Visual Auditor after tests and deterministic
+quality gates whenever the diff touches frontend files (`.html`, `.css`,
+`.js`/`.jsx`/`.ts`/`.tsx`, `.vue`, `.svelte`). The auditor starts the product,
+uses the available browser capability, checks desktop/mobile journeys,
+interaction states, accessibility, console/network failures, and motion, then
+writes `visual_report.md`. Missing browser evidence is fail-closed: Claude
+Reviewer cannot approve the run unless the report contains a standalone
+`VISUAL_APPROVED` line.
+
+`scripts/visual_verify_example.py` remains available for teams that prefer a
+deterministic project-specific Playwright command instead of the Codex browser
+auditor.
 
 If a `frontend-design`, `taste-skill`, animation-polish, or Figma MCP skill
 is installed in your local Claude Code environment, the architect,
@@ -352,6 +371,12 @@ Command values in `fullagent.json` can use these placeholders:
 - `{test_plan_file}`
 - `{diff_file}`
 - `{review_file}`
+- `{visual_report_file}`
+- `{quality_gate_log_file}`
+- `{product_quality_skill}`
+- `{frontend_quality_reference}`
+- `{backend_quality_reference}`
+- `{release_gates_reference}`
 - `{report_file}`
 - `{questions_file}`
 - `{answers_file}`

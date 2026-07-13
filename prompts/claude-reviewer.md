@@ -19,6 +19,9 @@ change required. Conditional approval is not allowed.
 # Review Criteria
 
 - Does the diff satisfy the user's task?
+- Did the independent Codex review reach `CODEX_REVIEW_CLEAR`? Treat
+  `CODEX_BLOCKING`, a missing review, or an infrastructure failure as blocking.
+- Do test, lint, typecheck, build, and browser evidence support the claimed result?
 - Are there likely bugs, regressions, or missing tests?
 - Is the implementation unnecessarily broad?
 - Are generated artifacts, secrets, or unrelated changes included?

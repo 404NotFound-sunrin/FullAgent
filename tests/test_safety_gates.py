@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import shlex
+import json
 from pathlib import Path
 
 import fullagent
@@ -76,6 +77,91 @@ def test_test_runner_fails_when_no_tests_exist(tmp_path: Path):
     assert "FULLAGENT_TESTS_MISSING" in result.stderr
 
 
+def test_quality_gate_rejects_unresolved_merge_markers(tmp_path: Path):
+    script = Path(__file__).parents[1] / "scripts" / "run_quality_gates.py"
+    (tmp_path / "app.py").write_text(
+        "<<<<<<< ours\nvalue = 1\n=======\nvalue = 2\n>>>>>>> theirs\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path)], text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    assert result.returncode == 1
+    assert "unresolved merge marker" in result.stderr
+
+
+def test_quality_gate_compiles_python_products(tmp_path: Path):
+    script = Path(__file__).parents[1] / "scripts" / "run_quality_gates.py"
+    (tmp_path / "app.py").write_text("answer = 42\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path)], text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    assert result.returncode == 0
+    assert "FULLAGENT_QUALITY_PASSED" in result.stdout
+
+
+def test_frontend_visual_gate_fails_closed_without_auditor(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    (ctx.worktree / "index.html").write_text("<main>Product</main>\n", encoding="utf-8")
+    config = json.loads(json.dumps(fullagent.DEFAULT_CONFIG))
+
+    assert not fullagent.run_visual_verifier(ctx, config)
+    assert fullagent.read_state_value(ctx, "visual_gate_required", False)
+    assert not fullagent.read_state_value(ctx, "visual_gate_passed", True)
+
+
+def test_frontend_visual_gate_accepts_exact_auditor_evidence(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    (ctx.worktree / "index.html").write_text("<main>Product</main>\n", encoding="utf-8")
+    config = json.loads(json.dumps(fullagent.DEFAULT_CONFIG))
+    screenshots = ctx.run_dir / "visual_screenshots"
+    desktop = screenshots / "desktop.png"
+    mobile = screenshots / "mobile.png"
+    screenshots.mkdir()
+    desktop.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 1024)
+    mobile.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 1024)
+    config["commands"]["visual_verifier"] = (
+        "printf '## Runtime\\nURL: http://127.0.0.1\\n"
+        "## Desktop Evidence\\n- Screenshot: " + str(desktop) + "\\n"
+        "## Mobile Evidence\\n- Screenshot: " + str(mobile) + "\\n"
+        "## State Coverage\\nsuccess\\n"
+        "## Accessibility And Motion\\nkeyboard checked\\n"
+        "## Console And Network\\nnone\\n\\nVISUAL_APPROVED\\n' > {visual_report_file}"
+    )
+
+    assert fullagent.run_visual_verifier(ctx, config)
+    assert fullagent.read_state_value(ctx, "visual_gate_passed", False)
+
+
+def test_independent_codex_review_requires_exact_clear_token(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    config = json.loads(json.dumps(fullagent.DEFAULT_CONFIG))
+    config["codex_quality"]["independent_review"] = True
+    config["commands"]["codex_reviewer"] = (
+        "printf 'No blocking findings.\\n\\nCODEX_REVIEW_CLEAR\\n' > {codex_review_file}"
+    )
+
+    assert fullagent.run_codex_reviewer(ctx, config)
+    assert fullagent.read_state_value(ctx, "codex_review_clear", False)
+
+
+def test_independent_codex_review_blocks_ambiguous_output(tmp_path: Path):
+    ctx = make_context(tmp_path)
+    config = json.loads(json.dumps(fullagent.DEFAULT_CONFIG))
+    config["codex_quality"]["independent_review"] = True
+    config["commands"]["codex_reviewer"] = (
+        "printf 'Looks mostly clear with one concern.\\n' > {codex_review_file}"
+    )
+
+    assert not fullagent.run_codex_reviewer(ctx, config)
+
+
 def test_image_design_attachment_is_referenced_without_text_decoding(tmp_path: Path):
     image = tmp_path / "design.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -124,7 +210,7 @@ def test_write_codex_agents_md_preserves_existing_content(tmp_path: Path):
     assert "# Product Rules" in text
     assert text.count(fullagent.FULLAGENT_AGENTS_START) == 1
     assert "Goal Contract" in text
-    assert "`frontend-skill`" in text
+    assert "`fullagent-product-quality`" in text
     assert "`stop-slop`" in text
 
 

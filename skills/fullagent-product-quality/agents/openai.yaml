@@ -1,0 +1,4 @@
+interface:
+  display_name: "FullAgent Product Quality"
+  short_description: "Build and audit production-grade full-stack products"
+  default_prompt: "Use -product-quality to build and verify this product end to end."

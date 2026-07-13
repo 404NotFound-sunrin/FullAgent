@@ -39,6 +39,9 @@ AGENTS = [
     {"stage": "answerer", "name": "Answerer", "owner": "Claude", "desc": "팀원 질문 답변"},
     {"stage": "tester", "name": "Test Runner", "owner": "FullAgent", "desc": "테스트 명령 실행"},
     {"stage": "fixer", "name": "Fixer", "owner": "Codex", "desc": "실패 테스트 수리"},
+    {"stage": "quality_gate", "name": "Quality Gate", "owner": "FullAgent", "desc": "린트·타입·빌드 검증"},
+    {"stage": "visual_verifier", "name": "Visual Auditor", "owner": "Codex", "desc": "실브라우저 UI·모션 검증"},
+    {"stage": "codex_reviewer", "name": "Independent Reviewer", "owner": "Codex", "desc": "독립 결함·보안 심사"},
     {"stage": "reviewer", "name": "Reviewer", "owner": "Claude", "desc": "diff 승인·거절"},
     {"stage": "review_fixer", "name": "Review Fixer", "owner": "Codex", "desc": "리뷰 피드백 반영"},
     {"stage": "judge", "name": "Judge", "owner": "Claude", "desc": "아레나 승자 선정"},
@@ -62,6 +65,9 @@ PIPELINE = [
 ALIAS = {
     "task": "skill_detector",
     "fixer": "tester",
+    "quality_gate": "tester",
+    "visual_verifier": "reviewer",
+    "codex_reviewer": "reviewer",
     "diff": "reviewer",
     "review_fixer": "reviewer",
     "answerer": "implementer",
@@ -79,7 +85,7 @@ ALIAS = {
 
 FAILED_STATUSES = {
     "failed", "worktree_not_writable", "implementation_missing", "tests_missing",
-    "tests_failed", "review_rejected", "integration_failed", "interrupted",
+    "tests_failed", "quality_failed", "review_rejected", "integration_failed", "interrupted",
     "shards_failed", "merge_failed",
 }
 STALE_AFTER_SECONDS = 20 * 60
@@ -120,6 +126,8 @@ ARTIFACT_FILES = [
     ("architecture.md", "모듈 아키텍처"),
     ("conversation.md", "에이전트 대화"),
     ("test-plan.md", "테스트 플랜"),
+    ("visual_report.md", "시각 검증"),
+    ("codex-review.md", "Codex 독립 리뷰"),
     ("questions.md", "질문"),
     ("answers.md", "답변"),
     ("candidates.md", "아레나 후보"),
@@ -139,6 +147,9 @@ AGENT_ARTIFACTS = {
     "reviewer": ["review.md"],
     "review_fixer": ["diff.patch"],
     "fixer": ["diff.patch"],
+    "quality_gate": [],
+    "visual_verifier": ["visual_report.md"],
+    "codex_reviewer": ["codex-review.md"],
     "judge": ["judge.md", "candidates.md"],
     "skill_detector": [],
     "tester": [],
@@ -680,13 +691,15 @@ const STATUS_LABEL = {
   review_rejected: "리뷰 거절", interrupted: "중단", created: "생성됨", dry_run_ready: "드라이런",
   needs_input: "입력 필요", shards_failed: "샤드 실패", merge_failed: "머지 실패",
   worktree_not_writable: "워크트리 쓰기 실패", implementation_missing: "구현 없음",
-  tests_missing: "테스트 없음", integration_failed: "통합 실패",
+  tests_missing: "테스트 없음", quality_failed: "품질 게이트 실패", integration_failed: "통합 실패",
 };
 const AGENT_LABEL = { working: "작업 중", waiting: "대기", done: "이번 런 완료", idle: "유휴", asking: "질문 대기 중" };
 const STAGE_LABEL = {
   task: "태스크", skill_detector: "스킬 감지", worktree: "워크트리", brainstormer: "브레인스토밍",
   planner: "계획", architect: "모듈 설계", test_writer: "테스트 작성", implementer: "구현", answerer: "질문 답변", tester: "테스트 실행",
   fixer: "수리", diff: "diff 생성", reviewer: "리뷰", review_fixer: "리뷰 반영",
+  quality_gate: "린트·타입·빌드 검증", visual_verifier: "브라우저 UI·모션 검증",
+  codex_reviewer: "Codex 독립 리뷰",
   arena: "아레나 병렬 실행", judge: "심사",
   splitter: "샤드 분할", shard: "샤드 병렬 실행", merge: "통합 머지", merge_fixer: "충돌 해결",
   integrator: "통합 배선",
@@ -696,7 +709,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"
 const badgeClass = (run) =>
   run.status === "running" ? "running" : run.status === "approved" ? "approved" :
   ["failed","worktree_not_writable","implementation_missing","tests_missing",
-   "tests_failed","review_rejected","integration_failed","interrupted"].includes(run.status) ? "failed" : "neutral";
+   "tests_failed","quality_failed","review_rejected","integration_failed","interrupted"].includes(run.status) ? "failed" : "neutral";
 const relTime = (iso) => {
   if (!iso) return "";
   const s = (Date.now() - new Date(iso).getTime()) / 1000;

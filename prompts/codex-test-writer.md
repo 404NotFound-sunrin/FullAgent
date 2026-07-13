@@ -21,6 +21,13 @@ binding workflow context alongside the task, plan, and architecture.
   contract or integration coverage where two modules meet.
 - Do not commit.
 
+# Final Response
+
+Your final response is saved as `test-plan.md`. Make it a concrete verification
+artifact, not a completion message. Include acceptance criterion mappings,
+tests added or changed with paths, failure cases covered, integration boundaries,
+commands to run, and any intentionally untested risk.
+
 # Asking Questions
 
 - If expected behavior is ambiguous and the plan does not settle it, do not
