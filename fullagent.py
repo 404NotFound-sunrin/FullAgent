@@ -21,10 +21,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 DEFAULT_CONFIG = {
@@ -44,6 +45,7 @@ DEFAULT_CONFIG = {
     "models": {
         "claude": {"name": "sonnet", "effort": "medium"},
         "codex": {"name": "gpt-5.4", "effort": "high"},
+        "stage_overrides": {},
     },
     "fallback": {
         "enabled": True,
@@ -51,6 +53,31 @@ DEFAULT_CONFIG = {
         "capacity_retry_budget_seconds": 300,
         "claude_permission_flags": "--permission-mode acceptEdits",
     },
+    # USD per 1M tokens, keyed by model name. Empty entry -> tokens are still
+    # recorded but the stage cost stays unpriced (0.0).
+    "pricing": {},
+    # Paths excluded from the review copy of the diff (diff-review.patch).
+    # The full diff.patch is always preserved for merges and forensics.
+    "review_diff_excludes": [
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+        "*.lock", "*.min.js", "*.min.css", "*.map", "*.snap",
+    ],
+    "cache": {
+        "enabled": False,
+        "dir": ".fullagent_cache",
+        # Only planning stages whose outputs are plain artifact files are safe
+        # to cache. Stages that mutate the worktree must never be listed here.
+        "cacheable_stages": ["brainstormer", "planner", "architect"],
+    },
+    "budget": {
+        # 0 disables each limit.
+        "max_cost_usd": 0,
+        "max_concurrent_children": 0,
+    },
+    # Run visual_verifier and codex_reviewer concurrently in the review loop.
+    "parallel_verification": False,
+    # Kill sibling shard children as soon as one shard fails unrecoverably.
+    "shard_fail_fast": True,
     "codex_quality": {
         "enabled": True,
         "write_agents_md": True,
@@ -61,6 +88,9 @@ DEFAULT_CONFIG = {
         "optional_search_mcp": ["WarpGrep", "@morphllm/morphmcp"],
         "frontend_visual_checks": True,
         "independent_review": False,
+        # Reuse passing visual evidence across review rounds while the
+        # frontend fingerprint is unchanged (backend-only fix rounds).
+        "reuse_visual_evidence": False,
     },
     "commands": {
         "skill_detector": "",
@@ -81,6 +111,7 @@ DEFAULT_CONFIG = {
         "splitter": "",
         "merge_fixer": "",
         "integrator": "",
+        "synthesizer": "",
         "commit": "git add -A && git commit -m {quoted_title}",
         "pr": "",
     },
@@ -108,6 +139,7 @@ DEFAULT_CONFIG = {
         "splitter": "Claude Splitter",
         "merge_fixer": "Codex Merge Fixer",
         "integrator": "Codex Integrator",
+        "synthesizer": "Codex Synthesizer",
         "commit": "Git Committer",
         "pr": "GitHub Publisher",
     },
@@ -180,6 +212,15 @@ def main() -> int:
 
     ensure_git_repo(control_repo)
     ensure_head_exists(control_repo)
+
+    if args.budget:
+        config.setdefault("budget", {})["max_cost_usd"] = args.budget
+    if args.no_cache:
+        config.setdefault("cache", {})["enabled"] = False
+
+    if args.resume:
+        return resume_run(control_repo, config, args)
+
     validate_config(config, args)
     repo = resolve_target_repo(control_repo, config, args)
     ensure_git_repo(repo)
@@ -209,7 +250,13 @@ def main() -> int:
     ctx.run_dir.mkdir(parents=True, exist_ok=False)
     ctx.messages_dir.mkdir(parents=True, exist_ok=True)
     ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    update_state(ctx, "created", "task", {"models": config["models"]})
+    update_state(
+        ctx, "created", "task",
+        {
+            "models": config["models"],
+            "run_flags": {"fast": bool(args.fast), "overnight": bool(args.overnight)},
+        },
+    )
     write_task(ctx, task)
     add_message(ctx, "user", "User", "Hackathon Brief", task)
 
@@ -227,78 +274,95 @@ def main() -> int:
     ensure_product_gitignore(ctx)
     write_codex_agents_md(ctx, config)
 
+    return run_pipeline_guarded(ctx, config, args, completed=set())
+
+
+def mark_stage_complete(ctx: RunContext, name: str) -> None:
+    """Record a durably-finished pipeline stage so --resume can skip it."""
+    with _STATE_LOCK:
+        completed = read_state_value(ctx, "completed_stages", [])
+        if not isinstance(completed, list):
+            completed = []
+        if name not in completed:
+            completed.append(name)
+        update_state(
+            ctx,
+            read_state_value(ctx, "status", "running"),
+            read_state_value(ctx, "current_stage", name),
+            {"completed_stages": completed},
+        )
+
+
+def import_inherited_plan(ctx: RunContext, parent_run_id: str) -> None:
+    """Copy the parent orchestrator's planning artifacts into this run.
+
+    Shard/arena children receive the parent's architecture as a binding
+    contract instead of re-running planner/architect (§3.2/§3.7): the child's
+    task text is already its complete spec, so it doubles as plan.md."""
+    parent_dir = ctx.control_repo / "runs" / parent_run_id
+    parent_architecture = parent_dir / "architecture.md"
+    if not parent_architecture.is_file() or not parent_architecture.read_text(
+        encoding="utf-8", errors="replace"
+    ).strip():
+        raise SystemExit(
+            f"--inherit-plan: parent run {parent_run_id} has no architecture.md"
+        )
+    ctx.architecture_file.write_text(
+        parent_architecture.read_text(encoding="utf-8", errors="replace"),
+        encoding="utf-8",
+    )
+    parent_plan = parent_dir / "plan.md"
+    if parent_plan.is_file() and parent_plan.read_text(
+        encoding="utf-8", errors="replace"
+    ).strip():
+        plan_text = parent_plan.read_text(encoding="utf-8", errors="replace")
+    else:
+        # Shard parents run architect+splitter but no planner: the shard spec
+        # embedded in this child's task file is the plan.
+        plan_text = (
+            "# Plan (inherited)\n\n"
+            "This run inherits its plan from the parent orchestrator "
+            f"`{parent_run_id}`. The task file above is the complete, "
+            "self-contained spec for this run; the architecture contract is "
+            "in architecture.md.\n\n"
+            + ctx.task_file.read_text(encoding="utf-8", errors="replace")
+        )
+    ctx.plan_file.write_text(plan_text, encoding="utf-8")
+    parent_brainstorm = parent_dir / "brainstorm.md"
+    if parent_brainstorm.is_file():
+        ctx.brainstorm_file.write_text(
+            parent_brainstorm.read_text(encoding="utf-8", errors="replace"),
+            encoding="utf-8",
+        )
+    add_message(
+        ctx, "planner", "FullAgent", "Plan Inherited",
+        f"Reused planning artifacts from parent run `{parent_run_id}`; "
+        "brainstormer, planner, and architect were skipped.",
+    )
+
+
+def run_pipeline_guarded(
+    ctx: RunContext,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    completed: set[str],
+) -> int:
     status = "failed"
     try:
-        if args.dry_run:
-            status = "dry_run_ready"
-            return finish(ctx, status, config, args)
-
-        if not args.fast:
-            update_state(ctx, "running", "brainstormer")
-            run_stage("brainstormer", ctx, config, required=False)
-            capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
-
-        update_state(ctx, "running", "planner")
-        run_stage("planner", ctx, config, required=True)
-        require_nonempty_artifact(ctx.plan_file, "planner")
-        capture_artifact_message(ctx, "planner", config, ctx.plan_file)
-        snapshot_worktree(ctx, "03-plan")
-
-        update_state(ctx, "running", "architect")
-        run_stage("architect", ctx, config, required=True)
-        require_nonempty_artifact(ctx.architecture_file, "architect")
-        capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
-        snapshot_worktree(ctx, "04-architecture")
-
-        update_state(ctx, "running", "test_writer")
-        run_stage_with_answers("test_writer", ctx, config, required=False)
-        capture_artifact_message(ctx, "test_writer", config, ctx.test_plan_file)
-        snapshot_worktree(ctx, "05-tests")
-
-        update_state(ctx, "running", "implementer")
-        run_stage_with_answers("implementer", ctx, config, required=True)
-        if not verify_meaningful_implementation(ctx):
-            return finish(ctx, "implementation_missing", config, args)
-        snapshot_worktree(ctx, "04-implement")
-
-        tests_ok = run_tests_with_fixes(ctx, config)
-        if not tests_ok:
-            status = (
-                "tests_missing"
-                if read_state_value(ctx, "test_failure_kind", "") == "missing"
-                else "tests_failed"
-            )
-            return finish(ctx, status, config, args)
-        snapshot_worktree(ctx, "05-green")
-
-        if not run_quality_gates_with_fixes(ctx, config):
-            return finish(ctx, "quality_failed", config, args)
-
-        approved = run_review_loop(ctx, config)
-        if not approved:
-            status = "review_rejected"
-            return finish(ctx, status, config, args)
-
-        if args.commit:
-            update_state(ctx, "running", "commit")
-            # Shard mode strips the managed AGENTS.md block before committing
-            # shard branches; the single-run commit must do the same so the
-            # orchestrator's injected context never lands in product history.
-            strip_codex_agents_md(ctx.worktree)
-            before_commit = git_head(ctx.worktree)
-            run_stage("commit", ctx, config, required=True)
-            if git_head(ctx.worktree) == before_commit:
-                raise RuntimeError("commit command succeeded without creating a commit")
-            snapshot_worktree(ctx, "07-commit")
-        if args.pr:
-            update_state(ctx, "running", "pr")
-            run_stage("pr", ctx, config, required=True)
-
-        status = "approved"
-        return finish(ctx, status, config, args)
+        return execute_pipeline(ctx, config, args, completed)
     except KeyboardInterrupt:
         status = "interrupted"
         add_message(ctx, "orchestrator", "FullAgent", "Interrupted", "Run interrupted by user.")
+        return finish(ctx, status, config, args)
+    except BudgetExceeded as exc:
+        # Cost ceiling, not a quality failure: preserve the run for resume.
+        status = "budget_exhausted"
+        update_state(
+            ctx,
+            "budget_exhausted",
+            read_state_value(ctx, "current_stage", "unknown"),
+            {"failure_summary": f"{type(exc).__name__}: {exc}"},
+        )
         return finish(ctx, status, config, args)
     except InfraInterrupted as exc:
         # Provider saturation, not a quality failure: preserve the run for resume.
@@ -333,6 +397,177 @@ def main() -> int:
                 cwd=ctx.repo,
                 check=False,
             )
+
+
+def execute_pipeline(
+    ctx: RunContext,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+    completed: set[str],
+) -> int:
+    """The linear stage pipeline shared by fresh runs and --resume.
+
+    `completed` holds durably-finished artifact stages to skip. Gate loops
+    (tests, quality, review) always re-run: their cheap deterministic checks
+    re-validate the worktree, and their state is not safely skippable."""
+    status = "failed"
+    if args.dry_run:
+        status = "dry_run_ready"
+        return finish(ctx, status, config, args)
+
+    inherit_parent = getattr(args, "inherit_plan", None)
+    if inherit_parent and "planner" not in completed:
+        import_inherited_plan(ctx, inherit_parent)
+        for name in ("brainstormer", "planner", "architect"):
+            mark_stage_complete(ctx, name)
+            completed.add(name)
+
+    if not args.fast and "brainstormer" not in completed:
+        update_state(ctx, "running", "brainstormer")
+        run_stage("brainstormer", ctx, config, required=False)
+        capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
+        mark_stage_complete(ctx, "brainstormer")
+
+    if "planner" not in completed:
+        update_state(ctx, "running", "planner")
+        run_stage("planner", ctx, config, required=True)
+        require_nonempty_artifact(ctx.plan_file, "planner")
+        capture_artifact_message(ctx, "planner", config, ctx.plan_file)
+        snapshot_worktree(ctx, "03-plan")
+        mark_stage_complete(ctx, "planner")
+
+    if "architect" not in completed:
+        update_state(ctx, "running", "architect")
+        run_stage("architect", ctx, config, required=True)
+        require_nonempty_artifact(ctx.architecture_file, "architect")
+        capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
+        snapshot_worktree(ctx, "04-architecture")
+        mark_stage_complete(ctx, "architect")
+
+    if "test_writer" not in completed:
+        update_state(ctx, "running", "test_writer")
+        run_stage_with_answers("test_writer", ctx, config, required=False)
+        capture_artifact_message(ctx, "test_writer", config, ctx.test_plan_file)
+        snapshot_worktree(ctx, "05-tests")
+        mark_stage_complete(ctx, "test_writer")
+
+    if "implementer" not in completed:
+        update_state(ctx, "running", "implementer")
+        run_stage_with_answers("implementer", ctx, config, required=True)
+    if not verify_meaningful_implementation(ctx):
+        return finish(ctx, "implementation_missing", config, args)
+    if "implementer" not in completed:
+        snapshot_worktree(ctx, "04-implement")
+        mark_stage_complete(ctx, "implementer")
+
+    tests_ok = run_tests_with_fixes(ctx, config)
+    if not tests_ok:
+        status = (
+            "tests_missing"
+            if read_state_value(ctx, "test_failure_kind", "") == "missing"
+            else "tests_failed"
+        )
+        return finish(ctx, status, config, args)
+    snapshot_worktree(ctx, "05-green")
+
+    if not run_quality_gates_with_fixes(ctx, config):
+        return finish(ctx, "quality_failed", config, args)
+
+    approved = run_review_loop(ctx, config)
+    if not approved:
+        status = "review_rejected"
+        return finish(ctx, status, config, args)
+
+    if args.commit:
+        update_state(ctx, "running", "commit")
+        # Shard mode strips the managed AGENTS.md block before committing
+        # shard branches; the single-run commit must do the same so the
+        # orchestrator's injected context never lands in product history.
+        strip_codex_agents_md(ctx.worktree)
+        before_commit = git_head(ctx.worktree)
+        run_stage("commit", ctx, config, required=True)
+        if git_head(ctx.worktree) == before_commit:
+            raise RuntimeError("commit command succeeded without creating a commit")
+        snapshot_worktree(ctx, "07-commit")
+    if args.pr:
+        update_state(ctx, "running", "pr")
+        run_stage("pr", ctx, config, required=True)
+
+    status = "approved"
+    return finish(ctx, status, config, args)
+
+
+RESUMABLE_STAGES = ("brainstormer", "planner", "architect", "test_writer", "implementer")
+
+
+def resume_run(
+    control_repo: Path, config: dict[str, Any], args: argparse.Namespace
+) -> int:
+    """Continue a preserved run (--resume <run-id>) from its last durable stage."""
+    run_id = args.resume
+    run_dir = control_repo / "runs" / run_id
+    state_file = run_dir / "state.json"
+    if not state_file.exists():
+        raise SystemExit(f"Cannot resume: runs/{run_id}/state.json does not exist")
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    if state.get("status") == "approved":
+        raise SystemExit(f"Run {run_id} is already approved; nothing to resume")
+
+    repo_value = state.get("repo") or state.get("target_repo", "")
+    repo = Path(repo_value)
+    if not repo_value or not repo.exists():
+        raise SystemExit(f"Cannot resume: product repository missing: {repo_value!r}")
+    ensure_git_repo(repo)
+    validate_config(config, args)
+
+    title = state.get("title", run_id)
+    ctx = build_run_context(control_repo, repo, config, run_id, title)
+    stored_worktree = Path(state.get("worktree", str(ctx.worktree)))
+    stored_branch = state.get("branch", ctx.branch)
+    ctx = replace(ctx, worktree=stored_worktree, branch=stored_branch)
+    if not ctx.worktree.exists():
+        raise SystemExit(
+            f"Cannot resume: worktree is gone ({ctx.worktree}). "
+            "Start a fresh run instead."
+        )
+    ctx.messages_dir.mkdir(parents=True, exist_ok=True)
+    ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+    previous_models = state.get("models") or {}
+    if previous_models and previous_models != config.get("models"):
+        add_message(
+            ctx, "orchestrator", "FullAgent", "Resume Model Drift",
+            "The configured models changed since this run was created. "
+            f"Then: `{json.dumps(previous_models, ensure_ascii=False)}` · "
+            f"Now: `{json.dumps(config.get('models'), ensure_ascii=False)}`",
+        )
+
+    completed = {
+        name for name in state.get("completed_stages", []) if name in RESUMABLE_STAGES
+    }
+    # A run originally launched with --fast must stay fast on resume.
+    if (state.get("run_flags") or {}).get("fast") and not args.fast:
+        args.fast = True
+    update_state(
+        ctx, "running", state.get("current_stage", "task"),
+        {
+            "resumed_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "resume_count": int(state.get("resume_count", 0) or 0) + 1,
+            "models": config["models"],
+        },
+    )
+    add_message(
+        ctx, "orchestrator", "FullAgent", "Run Resumed",
+        f"Previous status: `{state.get('status')}` at stage "
+        f"`{state.get('current_stage')}`.\n\n"
+        + (
+            "Skipping completed stages: "
+            + ", ".join(f"`{name}`" for name in sorted(completed))
+            if completed else "No stages recorded as complete; re-running all."
+        ),
+    )
+    write_codex_agents_md(ctx, config)
+    return run_pipeline_guarded(ctx, config, args, completed)
 
 
 def parse_args() -> argparse.Namespace:
@@ -384,6 +619,41 @@ def parse_args() -> argparse.Namespace:
         help="Arena mode: remove losing candidates' worktrees and branches after judging.",
     )
     parser.add_argument(
+        "--arena-fork-at",
+        choices=("task", "implementer"),
+        default="task",
+        help="Arena mode: 'task' (default) plans independently per candidate; "
+        "'implementer' runs brainstorm/plan/architecture once and forks candidates from the shared plan.",
+    )
+    parser.add_argument(
+        "--arena-synthesize",
+        action="store_true",
+        help="Arena mode: after judging, merge the best parts of all candidates into a "
+        "synthesis worktree and re-run every gate. Falls back to the plain winner on any failure.",
+    )
+    parser.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        help="Resume a preserved run from its last completed stage (skips finished planning/implementation stages, re-runs all gates).",
+    )
+    parser.add_argument(
+        "--budget",
+        type=float,
+        default=0.0,
+        help="Stop starting new stages once the accumulated (parsed+estimated) cost reaches this USD amount. The run is preserved for --resume.",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable the planning-stage result cache for this run.",
+    )
+    parser.add_argument(
+        "--no-fail-fast",
+        action="store_true",
+        help="Shard mode: keep sibling shards running even after one shard fails unrecoverably.",
+    )
+    parser.add_argument("--inherit-plan", metavar="RUN_ID", help=argparse.SUPPRESS)
+    parser.add_argument(
         "--shards",
         type=int,
         default=0,
@@ -402,15 +672,17 @@ def parse_args() -> argparse.Namespace:
         help="Remove the worktree after the run finishes.",
     )
     args = parser.parse_args()
-    if not (args.init or args.doctor or args.list_runs) and not args.task:
-        parser.error("task is required unless --init, --doctor, or --list-runs is used")
-    if (
-        not (args.init or args.doctor or args.list_runs)
-        and not (args.target_repo or args.new_project)
-    ):
+    utility_mode = args.init or args.doctor or args.list_runs or bool(args.resume)
+    if not utility_mode and not args.task:
+        parser.error("task is required unless --init, --doctor, --list-runs, or --resume is used")
+    if not utility_mode and not (args.target_repo or args.new_project):
         parser.error("product repository required: use --target-repo PATH or --new-project NAME")
     if args.pr and not args.commit:
         parser.error("--pr requires --commit: a PR must not be opened without a commit")
+    if args.resume and (args.candidates or args.shards):
+        parser.error("--resume continues a single run and cannot be combined with --candidates/--shards")
+    if args.budget < 0:
+        parser.error("--budget must be a positive USD amount")
     return args
 
 
@@ -518,9 +790,11 @@ def doctor(repo: Path, config: dict[str, Any]) -> int:
         "codex-implementer.md",
         "claude-answerer.md",
         "claude-judge.md",
+        "claude-judge-synthesize.md",
         "claude-splitter.md",
         "codex-merge-fixer.md",
         "codex-integrator.md",
+        "codex-synthesizer.md",
         "codex-fixer.md",
         "codex-review-fixer.md",
         "claude-reviewer.md",
@@ -649,15 +923,17 @@ def validate_config(config: dict[str, Any], args: argparse.Namespace) -> None:
     validate_models(config.get("models", {}))
 
 
+MODEL_EFFORT_CHOICES = {
+    "claude": {"low", "medium", "high", "max"},
+    "codex": {"minimal", "low", "medium", "high", "xhigh"},
+}
+
+
 def validate_models(models: Any) -> None:
     if not isinstance(models, dict):
         raise SystemExit("models must be an object")
-    effort_choices = {
-        "claude": {"low", "medium", "high", "max"},
-        "codex": {"minimal", "low", "medium", "high", "xhigh"},
-    }
     problems = []
-    for provider, choices in effort_choices.items():
+    for provider, choices in MODEL_EFFORT_CHOICES.items():
         settings = models.get(provider)
         if not isinstance(settings, dict):
             problems.append(f"models.{provider} must be an object")
@@ -668,8 +944,40 @@ def validate_models(models: Any) -> None:
             problems.append(f"models.{provider}.name={name!r}")
         if effort not in choices:
             problems.append(f"models.{provider}.effort={effort!r}")
+    problems.extend(stage_override_problems(models.get("stage_overrides", {})))
     if problems:
         raise SystemExit("fullagent.json has invalid model settings: " + ", ".join(problems))
+
+
+def stage_override_problems(overrides: Any) -> list[str]:
+    """Validate models.stage_overrides: partial {stage: {provider: {name?, effort?}}}."""
+    if not overrides:
+        return []
+    if not isinstance(overrides, dict):
+        return ["models.stage_overrides must be an object"]
+    problems = []
+    for stage, providers in overrides.items():
+        if not isinstance(providers, dict):
+            problems.append(f"models.stage_overrides.{stage} must be an object")
+            continue
+        for provider, settings in providers.items():
+            if provider not in MODEL_EFFORT_CHOICES:
+                problems.append(
+                    f"models.stage_overrides.{stage}.{provider} is not a known provider"
+                )
+                continue
+            if not isinstance(settings, dict):
+                problems.append(f"models.stage_overrides.{stage}.{provider} must be an object")
+                continue
+            name = settings.get("name")
+            if name is not None and (
+                not isinstance(name, str) or not MODEL_NAME_PATTERN.fullmatch(name)
+            ):
+                problems.append(f"models.stage_overrides.{stage}.{provider}.name={name!r}")
+            effort = settings.get("effort")
+            if effort is not None and effort not in MODEL_EFFORT_CHOICES[provider]:
+                problems.append(f"models.stage_overrides.{stage}.{provider}.effort={effort!r}")
+    return problems
 
 
 def apply_model_overrides(config: dict[str, Any], args: argparse.Namespace) -> None:
@@ -1194,42 +1502,66 @@ def warn_if_implementation_ignores_architecture(
 
 CONFLICT_MARKER_PATTERN = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.MULTILINE)
 
+SCAN_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", "coverage"}
+
+
+def iter_scannable_files(worktree: Path) -> Iterator[Path]:
+    """Yield product files worth content-scanning.
+
+    Prefers `git ls-files` (tracked + untracked-but-not-ignored) so installed
+    dependency trees like node_modules never get read. Falls back to a
+    directory walk with the same exclusions when git is unavailable."""
+    listing = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=worktree, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if listing.returncode == 0:
+        for line in listing.stdout.splitlines():
+            path = worktree / line
+            if path.is_file():
+                yield path
+        return
+    for path in worktree.rglob("*"):
+        if not path.is_file() or any(part in SCAN_SKIP_DIRS for part in path.parts):
+            continue
+        yield path
+
 
 def find_conflict_marker_file(worktree: Path) -> Path | None:
-    """Return the first tracked file still containing a raw merge-conflict marker."""
-    for path in worktree.rglob("*"):
-        if not path.is_file() or ".git" in path.parts:
-            continue
+    """Return the first product file still containing a raw merge-conflict marker."""
+    conflict, _ = scan_integration_seams(worktree)
+    return conflict
+
+
+def scan_integration_seams(worktree: Path) -> tuple[Path | None, Path | None]:
+    """Single pass over product files looking for both unresolved conflict
+    markers and TODO(integration) placeholders."""
+    conflict_file: Path | None = None
+    todo_file: Path | None = None
+    for path in iter_scannable_files(worktree):
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if CONFLICT_MARKER_PATTERN.search(text):
-            return path
-    return None
+        if conflict_file is None and CONFLICT_MARKER_PATTERN.search(text):
+            conflict_file = path
+        if todo_file is None and "TODO(integration)" in text:
+            todo_file = path
+        if conflict_file is not None and todo_file is not None:
+            break
+    return conflict_file, todo_file
 
 
 def verify_integration_complete(ctx: RunContext) -> bool:
-    conflict_file = find_conflict_marker_file(ctx.worktree)
-    if conflict_file is not None:
+    conflict_file, todo_file = scan_integration_seams(ctx.worktree)
+    seam = conflict_file or todo_file
+    if seam is not None:
         add_message(
             ctx, "integrator", "FullAgent", "Integration Incomplete",
-            f"Unresolved integration seam: `{conflict_file.relative_to(ctx.worktree)}`",
+            f"Unresolved integration seam: `{seam.relative_to(ctx.worktree)}`",
         )
         return False
-    for path in ctx.worktree.rglob("*"):
-        if not path.is_file() or ".git" in path.parts:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if "TODO(integration)" in text:
-            add_message(
-                ctx, "integrator", "FullAgent", "Integration Incomplete",
-                f"Unresolved integration seam: `{path.relative_to(ctx.worktree)}`",
-            )
-            return False
     return True
 
 
@@ -1298,6 +1630,19 @@ def run_stage_with_answers(
             if answers_file.exists()
             else ""
         )
+        # The stage re-run replays the whole prompt in a fresh session, so
+        # tell the executor the worktree already holds its previous progress:
+        # continuing beats re-exploring (and re-implementing) from scratch.
+        if answers.strip():
+            answers_file.write_text(
+                answers.rstrip()
+                + "\n\n# Continuation Notice (FullAgent)\n\n"
+                "Your previous attempt already left partial work in this "
+                "worktree. Before doing anything else, run `git status` and "
+                "`git diff`, review what exists, and continue from it. Do not "
+                "start over, recreate existing files, or duplicate work.\n",
+                encoding="utf-8",
+            )
         append_conversation(
             conversation_file,
             role_name(config, "answerer"),
@@ -1432,6 +1777,47 @@ def run_quality_gates_with_fixes(ctx: RunContext, config: dict[str, Any]) -> boo
     return False
 
 
+def frontend_fingerprint(ctx: RunContext, base: str = "HEAD") -> str:
+    """Fingerprint only the frontend-suffix part of the diff. Used to reuse
+    visual evidence across review rounds that touched no frontend file.
+    Returns "" when there is no frontend change to fingerprint."""
+    subprocess.run(
+        ["git", "add", "-A", "-N"], cwd=ctx.worktree,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    frontend = [
+        name for name in changed_files(ctx, base)
+        if Path(name).suffix.lower() in FRONTEND_SUFFIXES
+    ]
+    if not frontend:
+        return ""
+    result = subprocess.run(
+        ["git", "diff", "--binary", base, "--", *frontend],
+        cwd=ctx.worktree, text=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    return hashlib.sha256(result.stdout).hexdigest()
+
+
+def reuse_visual_evidence(ctx: RunContext, config: dict[str, Any], base: str) -> bool:
+    """True when a previous passing visual audit still describes the current
+    frontend revision, so the browser session can be skipped this round."""
+    if not codex_quality_config(config).get("reuse_visual_evidence", False):
+        return False
+    if not read_state_value(ctx, "visual_gate_passed", False):
+        return False
+    stored = read_state_value(ctx, "visual_frontend_fingerprint", "")
+    if not stored:
+        return False
+    if not (ctx.run_dir / "visual_report.md").exists():
+        return False
+    try:
+        current = frontend_fingerprint(ctx, base)
+    except subprocess.CalledProcessError:
+        return False
+    return bool(current) and current == stored
+
+
 def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HEAD") -> bool:
     """Require real browser evidence for frontend changes."""
     quality = codex_quality_config(config)
@@ -1443,6 +1829,18 @@ def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HE
     update_state(ctx, "running", "visual_verifier", {"visual_gate_required": required})
     if not required:
         update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": True})
+        return True
+    if reuse_visual_evidence(ctx, config, base):
+        add_message(
+            ctx, "visual_verifier", role_name(config, "visual_verifier"),
+            "Visual Evidence Reused",
+            "The frontend part of the diff is unchanged since the last passing "
+            "visual audit, so the browser session was skipped this round.",
+        )
+        update_state(
+            ctx, "running", "visual_verifier",
+            {"visual_gate_passed": True, "visual_evidence_reused": True},
+        )
         return True
     if not config["commands"].get("visual_verifier"):
         add_message(
@@ -1481,7 +1879,15 @@ def run_visual_verifier(ctx: RunContext, config: dict[str, Any], base: str = "HE
             "The worktree changed while browser evidence was being captured; "
             "a new acceptance revision is required.",
         )
-    update_state(ctx, "running", "visual_verifier", {"visual_gate_passed": passed})
+    extra_state: dict[str, Any] = {
+        "visual_gate_passed": passed, "visual_evidence_reused": False,
+    }
+    if passed:
+        try:
+            extra_state["visual_frontend_fingerprint"] = frontend_fingerprint(ctx, base)
+        except subprocess.CalledProcessError:
+            extra_state["visual_frontend_fingerprint"] = ""
+    update_state(ctx, "running", "visual_verifier", extra_state)
     return passed
 
 
@@ -1614,6 +2020,33 @@ def run_reviewer(ctx: RunContext, config: dict[str, Any]) -> bool:
     return approved
 
 
+def run_verification_pair(ctx: RunContext, config: dict[str, Any], diff_base: str) -> None:
+    """Run the two independent pre-review verifications, optionally in
+    parallel. They validate the same diff but never read each other's output;
+    the reviewer consumes both results afterwards. State writes are safe
+    because update_state/add_message serialize on _STATE_LOCK."""
+    if not config.get("parallel_verification", False):
+        run_visual_verifier(ctx, config, base=diff_base)
+        run_codex_reviewer(ctx, config)
+        return
+    visual_errors: list[BaseException] = []
+
+    def _visual() -> None:
+        try:
+            run_visual_verifier(ctx, config, base=diff_base)
+        except BaseException as exc:  # propagated after join
+            visual_errors.append(exc)
+
+    thread = threading.Thread(target=_visual, name="visual-verifier", daemon=True)
+    thread.start()
+    try:
+        run_codex_reviewer(ctx, config)
+    finally:
+        thread.join()
+    if visual_errors:
+        raise visual_errors[0]
+
+
 def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "HEAD") -> bool:
     """Run a closed verification loop.
 
@@ -1624,10 +2057,9 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
     max_attempts = int(config.get("max_review_attempts", 2))
     for attempt in range(max_attempts + 1):
         update_state(ctx, "running", "diff", {"review_attempt": attempt + 1})
-        write_diff(ctx, base=diff_base)
+        write_diff(ctx, base=diff_base, config=config)
 
-        run_visual_verifier(ctx, config, base=diff_base)
-        run_codex_reviewer(ctx, config)
+        run_verification_pair(ctx, config, diff_base)
 
         update_state(ctx, "running", "reviewer", {"review_attempt": attempt + 1})
         approved = run_reviewer(ctx, config)
@@ -1671,7 +2103,7 @@ def run_review_loop(ctx: RunContext, config: dict[str, Any], diff_base: str = "H
     return False
 
 
-def write_diff(ctx: RunContext, base: str = "HEAD") -> None:
+def write_diff(ctx: RunContext, base: str = "HEAD", config: dict[str, Any] | None = None) -> None:
     subprocess.run(
         ["git", "reset"], cwd=ctx.worktree,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
@@ -1679,13 +2111,42 @@ def write_diff(ctx: RunContext, base: str = "HEAD") -> None:
     run(["git", "add", "-A", "-N"], ctx.worktree)
     result = run(["git", "diff", "--binary", base], ctx.worktree, capture=True)
     ctx.diff_file.write_text(result.stdout, encoding="utf-8")
+    review_bytes = write_review_diff(ctx, base, config)
     add_message(
         ctx,
         "orchestrator",
         "FullAgent",
         "Diff Generated",
-        f"Diff bytes: `{len(result.stdout.encode('utf-8'))}`\n\n`{ctx.diff_file}`",
+        f"Diff bytes: `{len(result.stdout.encode('utf-8'))}` "
+        f"(review copy: `{review_bytes}`)\n\n`{ctx.diff_file}`",
     )
+
+
+def review_diff_file(ctx: RunContext) -> Path:
+    return ctx.run_dir / "diff-review.patch"
+
+
+def write_review_diff(ctx: RunContext, base: str, config: dict[str, Any] | None) -> int:
+    """Write a reviewer-facing diff that drops lockfiles, minified bundles and
+    binary payloads. The full diff.patch is untouched; this only shrinks what
+    gets pasted into reviewer prompts as {review_diff_file}."""
+    excludes = (config or DEFAULT_CONFIG).get(
+        "review_diff_excludes", DEFAULT_CONFIG["review_diff_excludes"]
+    )
+    pathspecs = ["."] + [f":(exclude){pattern}" for pattern in excludes]
+    stat = run(["git", "diff", "--stat", base], ctx.worktree, capture=True)
+    filtered = run(["git", "diff", base, "--", *pathspecs], ctx.worktree, capture=True)
+    content = (
+        "# Review diff (lockfiles/minified/binary payloads excluded; "
+        "full diff in diff.patch)\n\n"
+        "## Change summary (all files)\n\n"
+        f"{stat.stdout.strip()}\n\n"
+        "## Reviewable changes\n\n"
+        f"{filtered.stdout}"
+    )
+    path = review_diff_file(ctx)
+    path.write_text(content, encoding="utf-8")
+    return len(content.encode("utf-8"))
 
 
 def finish(
@@ -1695,10 +2156,17 @@ def finish(
     args: argparse.Namespace,
 ) -> int:
     blockers = completion_blockers(ctx, status)
+    costs = run_cost_summary(ctx.run_dir, include_children=False)
     report = [
         f"# FullAgent Report: {ctx.title}",
         "",
         f"- Status: `{status}`",
+        f"- Total cost: `${costs['total_cost_usd']:.2f}`"
+        + (
+            f" (est. ${costs['total_estimated_cost_usd']:.2f} included)"
+            if costs["total_estimated_cost_usd"] else ""
+        ),
+        f"- Total tokens: `{costs['total_tokens_in']:,} in / {costs['total_tokens_out']:,} out`",
         f"- Run ID: `{ctx.run_id}`",
         f"- Control repository: `{ctx.control_repo}`",
         f"- Product repository: `{ctx.repo}`",
@@ -1761,6 +2229,11 @@ def completion_blockers(ctx: RunContext, status: str) -> list[str]:
         blockers.append(f"Test gate did not pass (`{status}`).")
     if status == "quality_failed":
         blockers.append("Lint, typecheck, build, or static quality gate did not pass.")
+    if status == "budget_exhausted":
+        blockers.append(
+            "Cost budget was exhausted before the pipeline finished. "
+            "Raise --budget (or budget.max_cost_usd) and resume with --resume."
+        )
     if status == "implementation_missing":
         blockers.append("Implementer produced no meaningful product source change.")
     if status == "review_rejected":
@@ -1895,8 +2368,24 @@ def run_arena(
     ctx.snapshots_dir.mkdir(parents=True, exist_ok=True)
     write_task(ctx, task)
 
+    shared_plan = args.arena_fork_at == "implementer"
+    if shared_plan:
+        # Fork after planning (§3.7): brainstorm/plan/architecture run once
+        # here and candidates inherit them, diverging only at implementation.
+        if not args.fast:
+            update_state(ctx, "running", "brainstormer")
+            run_stage("brainstormer", ctx, config, required=False)
+            capture_artifact_message(ctx, "brainstormer", config, ctx.brainstorm_file)
+        update_state(ctx, "running", "planner")
+        run_stage("planner", ctx, config, required=True)
+        require_nonempty_artifact(ctx.plan_file, "planner")
+        capture_artifact_message(ctx, "planner", config, ctx.plan_file)
+        update_state(ctx, "running", "architect")
+        run_stage("architect", ctx, config, required=True)
+        require_nonempty_artifact(ctx.architecture_file, "architect")
+        capture_artifact_message(ctx, "architect", config, ctx.architecture_file)
+
     hints = config.get("approach_hints") or DEFAULT_CONFIG["approach_hints"]
-    children: list[tuple[str, subprocess.Popen[bytes], Any]] = []
     child_ids = [f"{arena_id}-c{index + 1}" for index in range(count)]
     update_state(
         ctx, "running", "arena",
@@ -1906,13 +2395,15 @@ def run_arena(
         ctx,
         "arena",
         "FullAgent Arena",
-        f"Arena Started: {count} candidates",
+        f"Arena Started: {count} candidates"
+        + (" (shared plan fork)" if shared_plan else ""),
         "\n".join(
             f"- `{cid}`: {hints[index % len(hints)]}"
             for index, cid in enumerate(child_ids)
         ),
     )
 
+    specs: list[ChildSpec] = []
     for index, cid in enumerate(child_ids):
         command = [
             sys.executable,
@@ -1928,45 +2419,59 @@ def run_arena(
             hints[index % len(hints)],
         ]
         append_model_overrides(command, args)
+        if shared_plan:
+            command.extend(["--inherit-plan", arena_id])
         if args.overnight:
             command.append("--overnight")
         if args.brief:
             command.extend(["--brief", args.brief])
         if args.design:
             command.extend(["--design", args.design])
-        log = open(ctx.run_dir / f"candidate-{index + 1}.log", "wb")
-        children.append(
-            (cid, subprocess.Popen(
-                command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True,
-            ), log)
+        if args.no_cache:
+            command.append("--no-cache")
+        if args.budget:
+            command.extend(["--budget", str(args.budget)])
+        specs.append(ChildSpec(cid, command, ctx.run_dir / f"candidate-{index + 1}.log"))
+
+    budget_cfg = config.get("budget", {}) if isinstance(config.get("budget"), dict) else {}
+    outcomes, abort_reason = run_child_orchestrators(
+        control_repo, config, specs,
+        max_concurrent=int(budget_cfg.get("max_concurrent_children", 0) or 0),
+        budget_limit=float(budget_cfg.get("max_cost_usd", 0) or 0),
+        budget_run_dir=ctx.run_dir,
+    )
+    if abort_reason == "budget":
+        add_message(
+            ctx, "arena", "FullAgent Arena", "Arena Budget Exhausted",
+            "The cost budget was spent before every candidate could start; "
+            "unstarted candidates were cancelled.",
         )
-        # Stagger launches so concurrent `git worktree add` calls don't race.
-        time.sleep(2)
 
     candidates = []
-    for index, (cid, proc, log) in enumerate(children, start=1):
-        finished = wait_child_orchestrator(proc, config)
-        log.close()
-        child_state: dict[str, Any] = {}
-        state_file = control_repo / "runs" / cid / "state.json"
-        if state_file.exists():
-            child_state = json.loads(state_file.read_text(encoding="utf-8"))
+    for index, cid in enumerate(child_ids, start=1):
+        outcome = outcomes.get(cid, {"finished": False, "status": "cancelled"})
+        child_state = read_child_state(control_repo, cid)
         diff_file = control_repo / "runs" / cid / "diff.patch"
         diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ""
+        review_diff = control_repo / "runs" / cid / "diff-review.patch"
+        judge_diff_text = (
+            review_diff.read_text(encoding="utf-8", errors="replace")
+            if review_diff.exists() else diff_text
+        )
         candidates.append(
             {
                 "run_id": cid,
                 "index": index,
-                "status": child_state.get("status", "failed") if finished else "timed_out",
+                "status": outcome["status"],
                 "fix_attempts": child_state.get("fix_attempt", 0),
                 "review_attempts": child_state.get("review_attempt", 0),
                 "question_rounds": child_state.get("question_round", 0),
                 "worktree": child_state.get("worktree", ""),
                 "diff": diff_text,
+                "judge_diff": judge_diff_text,
             }
         )
-        if not finished:
+        if outcome["status"] == "timed_out":
             add_message(
                 ctx, "arena", "FullAgent Arena", f"Candidate Timed Out: {cid}",
                 f"Killed after exceeding child_process_timeout_seconds "
@@ -1980,6 +2485,9 @@ def run_arena(
             f"Status: `{candidates[-1]['status']}` · diff {len(diff_text)} bytes",
         )
 
+    # The judge reads the hygienic review diff (lockfiles/binary noise removed)
+    # so its token budget goes to actual product code.
+    judge_diff_limit = 60000 if args.arena_synthesize else 15000
     candidates_file = ctx.run_dir / "candidates.md"
     sections = [f"# Candidates for: {title}", "", f"Task:\n\n{task}", ""]
     for candidate in candidates:
@@ -1994,7 +2502,7 @@ def run_arena(
                 f"- diff bytes: {len(candidate['diff'])}",
                 "",
                 "```diff",
-                candidate["diff"][:15000] or "(empty diff)",
+                candidate["judge_diff"][:judge_diff_limit] or "(empty diff)",
                 "```",
                 "",
             ]
@@ -2005,7 +2513,15 @@ def run_arena(
     judge_text = ""
     if config["commands"].get("judge"):
         update_state(ctx, "running", "judge")
-        result = run_stage("judge", ctx, config, required=False, check=False)
+        judge_extra: dict[str, str] = {}
+        if args.arena_synthesize:
+            synth_prompt = control_repo / "prompts" / "claude-judge-synthesize.md"
+            if synth_prompt.exists():
+                judge_extra["judge_prompt"] = shlex.quote(str(synth_prompt))
+        result = run_stage(
+            "judge", ctx, config, required=False, check=False,
+            extra=judge_extra or None,
+        )
         judge_file = ctx.run_dir / "judge.md"
         if judge_file.exists():
             judge_file_text = judge_file.read_text(encoding="utf-8", errors="replace")
@@ -2033,6 +2549,14 @@ def run_arena(
         f"{reason}\n\n{judge_text.strip()[:4000]}",
     )
 
+    if args.arena_synthesize:
+        synthesized = run_arena_synthesis(
+            ctx, repo, config, arena_id, winner, candidates, judge_file_text
+        )
+        if synthesized is not None:
+            winner = synthesized
+            reason = "synthesized from candidate strengths (all gates re-passed)"
+
     if args.cleanup_losers:
         for candidate in candidates:
             if candidate["run_id"] == winner["run_id"] or not candidate["worktree"]:
@@ -2049,6 +2573,7 @@ def run_arena(
             )
 
     final_status = winner["status"]
+    costs = run_cost_summary(ctx.run_dir)
     report = [
         f"# FullAgent Arena Report: {title}",
         "",
@@ -2056,6 +2581,12 @@ def run_arena(
         f"- Winner status: `{final_status}`",
         f"- Winner worktree: `{winner['worktree']}`",
         f"- Winner branch: `codex/{winner['run_id']}`",
+        f"- Total cost (all candidates): `${costs['total_cost_usd']:.2f}`"
+        + (
+            f" (est. ${costs['total_estimated_cost_usd']:.2f} included)"
+            if costs["total_estimated_cost_usd"] else ""
+        ),
+        f"- Total tokens: `{costs['total_tokens_in']:,} in / {costs['total_tokens_out']:,} out`",
         "",
         "## Candidates",
         "",
@@ -2083,6 +2614,125 @@ def run_arena(
     write_runs_index(control_repo)
     print(ctx.report_file)
     return 0 if final_status == "approved" else 1
+
+
+SYNTHESIS_SECTION = re.compile(r"(?ms)^## Synthesis Plan\s*$(.*)")
+
+
+def remove_worktree_and_branch(repo: Path, worktree: str | Path, branch: str) -> None:
+    if worktree:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree)],
+            cwd=repo, check=False,
+        )
+    subprocess.run(["git", "branch", "-D", branch], cwd=repo, check=False)
+
+
+def run_arena_synthesis(
+    ctx: RunContext,
+    repo: Path,
+    config: dict[str, Any],
+    arena_id: str,
+    winner: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    judge_file_text: str,
+) -> dict[str, Any] | None:
+    """Merge the judge's per-candidate picks into one synthesis worktree.
+
+    The candidates' cost is already spent; this recovers value from the
+    losers instead of discarding them. Strictly gated: the synthesis starts
+    from the winner's diff on a fresh worktree, applies the judge's plan via
+    the synthesizer stage, then must re-pass tests, quality gates, and the
+    full review loop. Any failure falls back to the plain winner."""
+    if not config["commands"].get("synthesizer"):
+        add_message(
+            ctx, "judge", role_name(config, "judge"), "Synthesis Skipped",
+            "--arena-synthesize is set but commands.synthesizer is not configured.",
+        )
+        return None
+    match = SYNTHESIS_SECTION.search(judge_file_text)
+    plan_text = match.group(1).strip() if match else ""
+    if not plan_text:
+        add_message(
+            ctx, "judge", role_name(config, "judge"), "Synthesis Skipped",
+            "The judge produced no `## Synthesis Plan` section; keeping the plain winner.",
+        )
+        return None
+    winner_diff = ctx.control_repo / "runs" / winner["run_id"] / "diff.patch"
+    if not winner_diff.is_file() or not winner_diff.read_text(
+        encoding="utf-8", errors="replace"
+    ).strip():
+        return None
+
+    (ctx.run_dir / "synthesis-plan.md").write_text(
+        f"# Synthesis Plan (from Claude Judge)\n\n"
+        f"Base candidate: `{winner['run_id']}`\n\n{plan_text}\n",
+        encoding="utf-8",
+    )
+    branch = f"codex/{arena_id}-synthesis"
+    worktree = ctx.worktree
+    synth_ctx = replace(ctx, branch=branch)
+    try:
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "worktree", "add", "-b", branch, str(worktree), "HEAD"], repo)
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(winner_diff)],
+            cwd=worktree, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if applied.returncode != 0:
+            add_message(
+                ctx, "judge", role_name(config, "judge"), "Synthesis Aborted",
+                f"Winner diff did not apply cleanly:\n\n```\n{applied.stdout}\n```",
+            )
+            remove_worktree_and_branch(repo, worktree, branch)
+            return None
+        write_codex_agents_md(synth_ctx, config)
+        update_state(ctx, "running", "integrator", {"synthesis_branch": branch})
+        run_stage_with_answers("synthesizer", synth_ctx, config, required=True, check=False)
+
+        gates_passed = (
+            verify_meaningful_implementation(synth_ctx)
+            and run_tests_with_fixes(synth_ctx, config)
+            and run_quality_gates_with_fixes(synth_ctx, config)
+            and run_review_loop(synth_ctx, config)
+        )
+    except Exception as exc:  # any pipeline error falls back to the winner
+        add_message(
+            ctx, "judge", role_name(config, "judge"), "Synthesis Failed",
+            f"{type(exc).__name__}: {exc}",
+        )
+        remove_worktree_and_branch(repo, worktree, branch)
+        return None
+
+    if not gates_passed:
+        add_message(
+            ctx, "judge", role_name(config, "judge"), "Synthesis Rejected",
+            "The synthesized revision did not re-pass every gate; "
+            "falling back to the plain winner.",
+        )
+        remove_worktree_and_branch(repo, worktree, branch)
+        return None
+
+    diff_text = (
+        ctx.diff_file.read_text(encoding="utf-8", errors="replace")
+        if ctx.diff_file.exists() else ""
+    )
+    add_message(
+        ctx, "judge", role_name(config, "judge"), "Synthesis Approved",
+        f"Synthesized branch `{branch}` re-passed tests, quality gates, and review.",
+    )
+    return {
+        "run_id": f"{arena_id}-synthesis",
+        "index": 0,
+        "status": "approved",
+        "fix_attempts": read_state_value(ctx, "fix_attempt", 0),
+        "review_attempts": read_state_value(ctx, "review_attempt", 0),
+        "question_rounds": read_state_value(ctx, "question_round", 0),
+        "worktree": str(worktree),
+        "diff": diff_text,
+        "judge_diff": diff_text,
+    }
 
 
 def parse_shards(text: str) -> list[dict[str, str]]:
@@ -2143,17 +2793,19 @@ def run_shards(
         "\n".join(f"- {shard['title']}" for shard in shards),
     )
 
-    children = []
     child_ids = [f"{shard_run_id}-s{index + 1}" for index in range(len(shards))]
     update_state(ctx, "running", "shard", {"shard_children": child_ids})
+    specs: list[ChildSpec] = []
     for index, (cid, shard) in enumerate(zip(child_ids, shards), start=1):
-        architecture = ctx.architecture_file.read_text(
-            encoding="utf-8", errors="replace"
-        )
+        # The architecture contract travels as an inherited artifact
+        # (--inherit-plan), not as pasted text: children skip planner and
+        # architect entirely instead of re-deriving (and drifting from) it.
         shard_task = (
             f"{shard['body']}\n\n# 전체 목표 (참고용, 다른 조각은 구현하지 말 것)\n\n"
-            f"{task}\n\n# Shared Architecture Contract\n\n{architecture}\n\n"
-            "Preserve this architecture and implement only the module assigned to this shard."
+            f"{task}\n\n# Shared Architecture Contract\n\n"
+            "The binding architecture contract is inherited from the parent "
+            "orchestrator into this run's architecture.md. Preserve it and "
+            "implement only the module assigned to this shard."
         )
         command = [
             sys.executable,
@@ -2163,30 +2815,44 @@ def run_shards(
             "--run-id", cid,
             "--title", f"{title}-샤드{index}-{shard['title'][:20]}",
             "--fast",
+            "--inherit-plan", shard_run_id,
         ]
         append_model_overrides(command, args)
-        log = open(ctx.run_dir / f"shard-{index}.log", "wb")
-        children.append(
-            (cid, shard, subprocess.Popen(
-                command, cwd=control_repo, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True,
-            ), log)
+        if args.no_cache:
+            command.append("--no-cache")
+        if args.budget:
+            command.extend(["--budget", str(args.budget)])
+        specs.append(ChildSpec(cid, command, ctx.run_dir / f"shard-{index}.log"))
+
+    fail_fast = bool(config.get("shard_fail_fast", True)) and not args.no_fail_fast
+    budget_cfg = config.get("budget", {}) if isinstance(config.get("budget"), dict) else {}
+    outcomes, abort_reason = run_child_orchestrators(
+        control_repo, config, specs,
+        max_concurrent=int(budget_cfg.get("max_concurrent_children", 0) or 0),
+        unrecoverable=SHARD_UNRECOVERABLE_STATUSES if fail_fast else None,
+        budget_limit=float(budget_cfg.get("max_cost_usd", 0) or 0),
+        budget_run_dir=ctx.run_dir,
+    )
+    if abort_reason.startswith("unrecoverable"):
+        failed_child = abort_reason.split(":", 1)[1]
+        add_message(
+            ctx, "shard", "FullAgent Shards", "Shards Aborted Early",
+            f"`{failed_child}` failed unrecoverably; sibling shards were "
+            "stopped to avoid burning their remaining runtime (fail-fast). "
+            "Use --no-fail-fast to let siblings finish instead.",
         )
-        time.sleep(2)
+    elif abort_reason == "budget":
+        add_message(
+            ctx, "shard", "FullAgent Shards", "Shard Budget Exhausted",
+            "The cost budget was spent before every shard could start.",
+        )
 
     results = []
-    for index, (cid, shard, proc, log) in enumerate(children, start=1):
-        finished = wait_child_orchestrator(proc, config)
-        log.close()
-        state_file = control_repo / "runs" / cid / "state.json"
-        status = "failed"
-        worktree = ""
-        if state_file.exists():
-            child_state = json.loads(state_file.read_text(encoding="utf-8"))
-            status = child_state.get("status", "failed")
-            worktree = child_state.get("worktree", "")
-        if not finished:
-            status = "timed_out"
+    for index, (cid, shard) in enumerate(zip(child_ids, shards), start=1):
+        outcome = outcomes.get(cid, {"finished": False, "status": "cancelled"})
+        status = outcome["status"]
+        worktree = read_child_state(control_repo, cid).get("worktree", "")
+        if status == "timed_out":
             add_message(
                 ctx, "shard", "FullAgent Shards", f"Shard Timed Out: {shard['title']}",
                 f"`{cid}` killed after exceeding child_process_timeout_seconds "
@@ -2325,6 +2991,7 @@ def report_shards(
     status: str,
     base_sha: str,
 ) -> None:
+    costs = run_cost_summary(ctx.run_dir)
     report = [
         f"# FullAgent Shard Report: {ctx.title}",
         "",
@@ -2334,6 +3001,12 @@ def report_shards(
         f"- Product repository: `{ctx.repo}`",
         f"- Integrated branch: `{integrated_branch or '(merge not reached)'}`",
         f"- Integrated worktree: `{ctx.worktree}`",
+        f"- Total cost (all shards): `${costs['total_cost_usd']:.2f}`"
+        + (
+            f" (est. ${costs['total_estimated_cost_usd']:.2f} included)"
+            if costs["total_estimated_cost_usd"] else ""
+        ),
+        f"- Total tokens: `{costs['total_tokens_in']:,} in / {costs['total_tokens_out']:,} out`",
         "",
         "## Shards",
         "",
@@ -2347,6 +3020,168 @@ def report_shards(
     write_dashboard(ctx)
     write_runs_index(ctx.control_repo)
     print(ctx.report_file)
+
+
+def config_for_stage(config: dict[str, Any], name: str) -> dict[str, Any]:
+    """Apply models.stage_overrides.<stage> on top of the run-wide models.
+
+    Returns the original config object when the stage has no override so the
+    default path stays byte-identical."""
+    overrides = config.get("models", {}).get("stage_overrides", {})
+    stage_override = overrides.get(name) if isinstance(overrides, dict) else None
+    if not isinstance(stage_override, dict) or not stage_override:
+        return config
+    effective = {**config, "models": json.loads(json.dumps(config["models"]))}
+    effective["models"].pop("stage_overrides", None)
+    deep_merge(effective["models"], stage_override)
+    return effective
+
+
+def enforce_budget(ctx: RunContext, config: dict[str, Any], name: str) -> None:
+    """Stop before starting a new stage once the accumulated cost (parsed plus
+    estimated) reaches budget.max_cost_usd. The run is preserved for resume."""
+    budget = config.get("budget", {}) if isinstance(config.get("budget"), dict) else {}
+    limit = float(budget.get("max_cost_usd", 0) or 0)
+    if limit <= 0:
+        return
+    spent = run_cost_summary(ctx.run_dir, include_children=True)["total_cost_usd"]
+    if spent < limit:
+        return
+    add_message(
+        ctx, name, role_name(config, name),
+        "Budget Exhausted",
+        f"Accumulated cost ${spent:.2f} reached the budget limit ${limit:.2f}. "
+        "The run is preserved; resume with --resume after raising the budget.",
+    )
+    raise BudgetExceeded(
+        f"budget exhausted before stage {name}: spent ${spent:.2f} of ${limit:.2f}"
+    )
+
+
+# Stages whose entire output is one artifact file in run_dir. Only these are
+# cacheable: stages that mutate the worktree must never be served from cache.
+STAGE_CACHE_ARTIFACTS = {
+    "brainstormer": "brainstorm_file",
+    "planner": "plan_file",
+    "architect": "architecture_file",
+}
+
+# Volatile per-run lines stripped from inputs before hashing so identical
+# briefs hit the same cache entry across runs.
+CACHE_VOLATILE_LINE = re.compile(r"(?m)^(Run ID|Created):.*$")
+
+
+def cache_settings(config: dict[str, Any]) -> dict[str, Any]:
+    cache = config.get("cache", {})
+    return cache if isinstance(cache, dict) else {}
+
+
+def stage_cache_artifact(name: str, ctx: RunContext) -> Path | None:
+    attr = STAGE_CACHE_ARTIFACTS.get(name)
+    return getattr(ctx, attr) if attr else None
+
+
+def stage_cache_dir(ctx: RunContext, config: dict[str, Any]) -> Path:
+    return (ctx.control_repo / str(cache_settings(config).get("dir", ".fullagent_cache"))).resolve()
+
+
+def stage_cache_enabled(name: str, config: dict[str, Any]) -> bool:
+    cache = cache_settings(config)
+    if not cache.get("enabled", False):
+        return False
+    cacheable = cache.get("cacheable_stages", [])
+    return isinstance(cacheable, list) and name in cacheable and name in STAGE_CACHE_ARTIFACTS
+
+
+def stage_cache_key(name: str, ctx: RunContext, config: dict[str, Any], rendered: str) -> str | None:
+    """Content hash of the stage's prompt inputs plus the models in effect.
+
+    Only the prompt-producing head of the pipeline is hashed (file contents,
+    not paths), so two runs of the same brief share a key even though every
+    rendered command contains run-specific absolute paths."""
+    try:
+        tokens = shlex.split(rendered.split("|", 1)[0])
+    except ValueError:
+        return None
+    hasher = hashlib.sha256()
+    hasher.update(name.encode())
+    models = config.get("models", DEFAULT_CONFIG["models"])
+    for provider in ("claude", "codex"):
+        settings = models.get(provider, {})
+        hasher.update(
+            f"{provider}:{settings.get('name')}:{settings.get('effort')}".encode()
+        )
+    for token in tokens:
+        path = Path(token)
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        hasher.update(path.name.encode())
+        hasher.update(CACHE_VOLATILE_LINE.sub("", text).encode())
+    return hasher.hexdigest()
+
+
+def stage_cache_lookup(
+    name: str, ctx: RunContext, config: dict[str, Any], key: str | None
+) -> subprocess.CompletedProcess[str] | None:
+    if key is None or not stage_cache_enabled(name, config):
+        return None
+    artifact = stage_cache_artifact(name, ctx)
+    if artifact is None:
+        return None
+    entry = stage_cache_dir(ctx, config) / name / key / artifact.name
+    if not entry.is_file():
+        return None
+    content = entry.read_text(encoding="utf-8", errors="replace")
+    if not content.strip():
+        return None
+    artifact.write_text(content, encoding="utf-8")
+    add_message(
+        ctx, name, role_name(config, name),
+        "Stage Cached",
+        f"Reused cached `{artifact.name}` (key `{key[:12]}…`). No AI call was made.",
+    )
+    record_stage_metrics(ctx, name, {
+        "duration_seconds": 0.0,
+        "attempts": 0,
+        "cached": True,
+        "cost_usd": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "exit_code": 0,
+    })
+    return subprocess.CompletedProcess(args=name, returncode=0, stdout="", stderr="")
+
+
+def stage_cache_store(
+    name: str, ctx: RunContext, config: dict[str, Any], key: str | None
+) -> None:
+    if key is None or not stage_cache_enabled(name, config):
+        return
+    artifact = stage_cache_artifact(name, ctx)
+    if artifact is None or not artifact.is_file():
+        return
+    content = artifact.read_text(encoding="utf-8", errors="replace")
+    if not content.strip():
+        return
+    entry_dir = stage_cache_dir(ctx, config) / name / key
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    (entry_dir / artifact.name).write_text(content, encoding="utf-8")
+    (entry_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "stage": name,
+                "run_id": ctx.run_id,
+                "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def run_stage(
@@ -2364,11 +3199,23 @@ def run_stage(
             raise SystemExit(f"Missing command: commands.{name} in fullagent.json")
         return subprocess.CompletedProcess(args=name, returncode=0, stdout="", stderr="")
 
+    config = config_for_stage(config, name)
+    enforce_budget(ctx, config, name)
     values = template_values(ctx, config)
     if extra:
         values.update(extra)
     rendered = command.format(**values)
     log_file = ctx.run_dir / f"{name}.log"
+
+    # The key hashes the stage's *inputs*, so compute it once here: after the
+    # stage runs, its own artifact would exist and poison a recomputed key.
+    cache_key = (
+        stage_cache_key(name, ctx, config, rendered)
+        if stage_cache_enabled(name, config) else None
+    )
+    cached = stage_cache_lookup(name, ctx, config, cache_key)
+    if cached is not None:
+        return cached
     add_message(
         ctx,
         name,
@@ -2487,7 +3334,10 @@ def run_stage(
         "capacity_errors": capacity_errors,
         "fallback_used": using_fallback,
         "exit_code": result.returncode,
+        **stage_cost_metrics(config, active_command, attempts),
     })
+    if result.returncode == 0:
+        stage_cache_store(name, ctx, config, cache_key)
     write_handoff(ctx, name, active_command, result)
     if infra_exhausted:
         add_message(
@@ -2533,6 +3383,13 @@ class InfraInterrupted(RuntimeError):
 
     Distinct from a quality failure: the work in the worktree is intact and
     the run should be resumed later, not judged as failed."""
+
+
+class BudgetExceeded(InfraInterrupted):
+    """Raised before starting a stage once budget.max_cost_usd is spent.
+
+    Subclasses InfraInterrupted on purpose: the run is preserved, not failed,
+    and --resume continues it after the budget is raised."""
 
 
 def is_transient_stage_failure(result: subprocess.CompletedProcess[str]) -> bool:
@@ -2603,16 +3460,215 @@ def build_fallback_command(rendered: str, ctx: RunContext, config: dict[str, Any
 
 def record_stage_metrics(ctx: RunContext, name: str, metrics: dict[str, Any]) -> None:
     """Accumulate per-stage operational metrics in state.json under stage_metrics."""
-    existing = read_state_value(ctx, "stage_metrics", {})
-    if not isinstance(existing, dict):
-        existing = {}
-    existing[name] = metrics
-    update_state(
-        ctx,
-        read_state_value(ctx, "status", "running"),
-        read_state_value(ctx, "current_stage", name),
-        {"stage_metrics": existing},
+    with _STATE_LOCK:
+        existing = read_state_value(ctx, "stage_metrics", {})
+        if not isinstance(existing, dict):
+            existing = {}
+        existing[name] = metrics
+        update_state(
+            ctx,
+            read_state_value(ctx, "status", "running"),
+            read_state_value(ctx, "current_stage", name),
+            {"stage_metrics": existing, **cost_totals(existing)},
+        )
+
+
+def cost_totals(stage_metrics: dict[str, Any]) -> dict[str, Any]:
+    """Roll per-stage token/cost metrics up into run-level totals."""
+    total_cost = 0.0
+    estimated_cost = 0.0
+    tokens_in = 0
+    tokens_out = 0
+    for metrics in stage_metrics.values():
+        if not isinstance(metrics, dict):
+            continue
+        total_cost += float(metrics.get("cost_usd", 0) or 0)
+        estimated_cost += float(metrics.get("estimated_cost_usd", 0) or 0)
+        tokens_in += int(metrics.get("tokens_in", 0) or 0)
+        tokens_in += int(metrics.get("estimated_tokens_in", 0) or 0)
+        tokens_out += int(metrics.get("tokens_out", 0) or 0)
+        tokens_out += int(metrics.get("estimated_tokens_out", 0) or 0)
+    return {
+        "total_cost_usd": round(total_cost + estimated_cost, 4),
+        "total_estimated_cost_usd": round(estimated_cost, 4),
+        "total_tokens_in": tokens_in,
+        "total_tokens_out": tokens_out,
+    }
+
+
+def run_cost_summary(run_dir: Path, *, include_children: bool = True) -> dict[str, Any]:
+    """Read a run's cost totals from state.json, optionally adding child runs
+    (arena candidates / shards) so parent reports can show the full spend."""
+    totals = {
+        "total_cost_usd": 0.0,
+        "total_estimated_cost_usd": 0.0,
+        "total_tokens_in": 0,
+        "total_tokens_out": 0,
+    }
+    state_file = run_dir / "state.json"
+    if not state_file.exists():
+        return totals
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return totals
+    own = cost_totals(state.get("stage_metrics", {}) or {})
+    for key in totals:
+        totals[key] += own[key]
+    if include_children:
+        children = list(state.get("arena_children", []) or [])
+        children += list(state.get("shard_children", []) or [])
+        for child_id in children:
+            child = run_cost_summary(run_dir.parent / child_id, include_children=False)
+            for key in totals:
+                totals[key] += child[key]
+    totals["total_cost_usd"] = round(totals["total_cost_usd"], 4)
+    totals["total_estimated_cost_usd"] = round(totals["total_estimated_cost_usd"], 4)
+    return totals
+
+
+# Best-effort token usage extraction from executor CLI output. Formats differ
+# between claude/codex releases, so every pattern is optional and estimation
+# is the fallback (marked with estimated_* field names).
+TOKEN_INPUT_PATTERN = re.compile(r'(?i)"?input[_ ]tokens"?\s*[:=]\s*"?([\d,]+)')
+TOKEN_OUTPUT_PATTERN = re.compile(r'(?i)"?(?:output|completion)[_ ]tokens"?\s*[:=]\s*"?([\d,]+)')
+TOKEN_TOTAL_PATTERN = re.compile(
+    r"(?i)(?:\btokens? used\b[:=]?|\"?total[_ ]tokens\"?\s*[:=])\s*\"?([\d,]+)"
+)
+COST_PATTERN = re.compile(r'(?i)"(?:total_)?cost_usd"\s*:\s*"?([\d.]+)')
+STAGE_PROVIDER_PATTERN = re.compile(r"(?:^|\|)\s*(claude|codex)\b")
+CHARS_PER_TOKEN_ESTIMATE = 4
+
+
+def parse_token_usage(text: str) -> dict[str, Any]:
+    usage: dict[str, Any] = {}
+    def _int(match: re.Match[str] | None) -> int | None:
+        return int(match.group(1).replace(",", "")) if match else None
+
+    tokens_in = _int(TOKEN_INPUT_PATTERN.search(text))
+    tokens_out = _int(TOKEN_OUTPUT_PATTERN.search(text))
+    tokens_total = _int(TOKEN_TOTAL_PATTERN.search(text))
+    if tokens_in is not None:
+        usage["tokens_in"] = tokens_in
+    if tokens_out is not None:
+        usage["tokens_out"] = tokens_out
+    if tokens_total is not None:
+        usage["tokens_total"] = tokens_total
+    cost_match = COST_PATTERN.search(text)
+    if cost_match:
+        try:
+            usage["cost_usd"] = float(cost_match.group(1))
+        except ValueError:
+            pass
+    return usage
+
+
+def stage_ai_provider(command: str) -> str | None:
+    """Identify which AI CLI a rendered stage command invokes, if any."""
+    match = None
+    for match in STAGE_PROVIDER_PATTERN.finditer(command):
+        pass  # keep the last CLI segment: fallback rewrites swap the consumer
+    return match.group(1) if match else None
+
+
+def estimate_prompt_bytes(command: str) -> int:
+    """Approximate prompt size by summing input files fed to render_prompt."""
+    head = command.split("|", 1)[0]
+    try:
+        tokens = shlex.split(head)
+    except ValueError:
+        return 0
+    total = 0
+    for token in tokens:
+        try:
+            path = Path(token)
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def stage_output_bytes(command: str, attempts_stdout: int) -> int:
+    """Size of the stage's produced text: redirected artifact plus stdout."""
+    total = attempts_stdout
+    for pattern in (SHELL_REDIRECT, CODEX_OUTPUT_FLAG):
+        match = pattern.search(command)
+        if match:
+            try:
+                path = Path(match.group(1).strip("'\""))
+                if path.is_file():
+                    total += path.stat().st_size
+            except OSError:
+                pass
+            break
+    return total
+
+
+def stage_cost_metrics(
+    config: dict[str, Any],
+    active_command: str,
+    attempts: list[tuple[str, subprocess.CompletedProcess[str]]],
+) -> dict[str, Any]:
+    """Token/cost metrics for one finished stage. Parsed numbers win; byte
+    based estimates (estimated_* fields) are the explicit fallback."""
+    provider = stage_ai_provider(active_command)
+    if provider is None:
+        return {}
+    models = config.get("models", DEFAULT_CONFIG["models"])
+    model_name = str(models.get(provider, {}).get("name", provider))
+    pricing = config.get("pricing", {}).get(model_name) or {}
+    price_in = float(pricing.get("input_per_1m", 0) or 0)
+    price_out = float(pricing.get("output_per_1m", 0) or 0)
+    combined = "\n".join(
+        attempt.stdout + "\n" + attempt.stderr for _, attempt in attempts
     )
+    usage = parse_token_usage(combined)
+    metrics: dict[str, Any] = {"ai_provider": provider, "ai_model": model_name}
+
+    if usage:
+        tokens_in = usage.get("tokens_in", 0)
+        tokens_out = usage.get("tokens_out", 0)
+        tokens_total = usage.get("tokens_total", tokens_in + tokens_out)
+        metrics.update(
+            {
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "tokens_total": tokens_total,
+                "token_source": "parsed",
+            }
+        )
+        if "cost_usd" in usage:
+            metrics["cost_usd"] = round(usage["cost_usd"], 6)
+        elif pricing and (tokens_in or tokens_out):
+            metrics["cost_usd"] = round(
+                tokens_in / 1e6 * price_in + tokens_out / 1e6 * price_out, 6
+            )
+        elif pricing and tokens_total:
+            # Only a total is known: price it at the blended rate and say so.
+            metrics["estimated_cost_usd"] = round(
+                tokens_total / 1e6 * (price_in + price_out) / 2, 6
+            )
+        return metrics
+
+    prompt_bytes = estimate_prompt_bytes(active_command) * max(len(attempts), 1)
+    output_bytes = stage_output_bytes(
+        active_command, sum(len(attempt.stdout) for _, attempt in attempts)
+    )
+    tokens_in = prompt_bytes // CHARS_PER_TOKEN_ESTIMATE
+    tokens_out = output_bytes // CHARS_PER_TOKEN_ESTIMATE
+    metrics.update(
+        {
+            "estimated_tokens_in": tokens_in,
+            "estimated_tokens_out": tokens_out,
+            "token_source": "estimated",
+        }
+    )
+    if pricing:
+        metrics["estimated_cost_usd"] = round(
+            tokens_in / 1e6 * price_in + tokens_out / 1e6 * price_out, 6
+        )
+    return metrics
 
 
 def write_handoff(
@@ -2691,6 +3747,157 @@ def kill_process_group(process: subprocess.Popen) -> None:
         pass
 
 
+@dataclass
+class ChildSpec:
+    """One arena candidate / shard child orchestrator process to launch."""
+    child_id: str
+    command: list[str]
+    log_path: Path
+
+
+# A shard in one of these states cannot be rescued by integration, so its
+# siblings' remaining runtime is pure waste. review_rejected is deliberately
+# absent (integration re-gates it) as are infra_interrupted/budget_exhausted
+# (preserved runs that may still be resumed).
+SHARD_UNRECOVERABLE_STATUSES = {
+    "failed", "worktree_not_writable", "implementation_missing",
+    "tests_missing", "tests_failed", "quality_failed", "interrupted",
+    "needs_input",
+}
+
+CHILD_POLL_INTERVAL_SECONDS = 2.0
+
+
+def read_child_state(control_repo: Path, child_id: str) -> dict[str, Any]:
+    state_file = control_repo / "runs" / child_id / "state.json"
+    if not state_file.exists():
+        return {}
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_child_status(control_repo: Path, child_id: str, status: str) -> None:
+    """Best-effort status overwrite for a child this orchestrator killed, so
+    dashboards do not show a dead process as running forever."""
+    state_file = control_repo / "runs" / child_id / "state.json"
+    state = read_child_state(control_repo, child_id)
+    if not state:
+        return
+    state["status"] = status
+    state["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    try:
+        write_text_atomic(state_file, json.dumps(state, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+
+
+def run_child_orchestrators(
+    control_repo: Path,
+    config: dict[str, Any],
+    specs: list[ChildSpec],
+    *,
+    max_concurrent: int = 0,
+    stagger_seconds: float = 2.0,
+    unrecoverable: set[str] | None = None,
+    budget_limit: float = 0.0,
+    budget_run_dir: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Launch child orchestrators with a bounded worker pool and poll them.
+
+    Replaces the launch-everything-then-wait-sequentially pattern:
+    - max_concurrent > 0 caps how many children run at once; a finished slot
+      is immediately refilled from the pending queue.
+    - unrecoverable (fail-fast): when a finished child lands in one of these
+      statuses, running siblings are killed and pending ones are cancelled.
+    - budget_limit: before each launch, the accumulated cost of the parent
+      run (children included) is checked; when spent, no new children start
+      but running ones drain normally.
+
+    Returns (outcomes keyed by child_id, abort_reason). Every child appears
+    in outcomes with a status of its own state.json status, or "timed_out" /
+    "cancelled" when this scheduler killed or skipped it.
+    """
+    timeout = int(config.get("child_process_timeout_seconds", 14400))
+    pending = list(specs)
+    running: dict[str, tuple[ChildSpec, subprocess.Popen[bytes], Any, float]] = {}
+    outcomes: dict[str, dict[str, Any]] = {}
+    abort_reason = ""
+
+    def launch_allowed() -> bool:
+        if max_concurrent > 0 and len(running) >= max_concurrent:
+            return False
+        if budget_limit > 0 and budget_run_dir is not None:
+            spent = run_cost_summary(budget_run_dir)["total_cost_usd"]
+            if spent >= budget_limit:
+                return False
+        return True
+
+    def kill_running(status: str) -> None:
+        for child_id, (_, process, log, _) in running.items():
+            kill_process_group(process)
+            process.wait()
+            log.close()
+            write_child_status(control_repo, child_id, status)
+            outcomes[child_id] = {"finished": False, "status": status}
+        running.clear()
+
+    try:
+        while pending or running:
+            while pending and not abort_reason and launch_allowed():
+                spec = pending.pop(0)
+                log = open(spec.log_path, "wb")
+                process = subprocess.Popen(
+                    spec.command, cwd=control_repo, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                running[spec.child_id] = (spec, process, log, time.monotonic() + timeout)
+                # Stagger launches so concurrent `git worktree add` calls don't race.
+                if pending:
+                    time.sleep(stagger_seconds)
+            if (
+                pending and not running and not abort_reason
+                and budget_limit > 0 and budget_run_dir is not None
+                and run_cost_summary(budget_run_dir)["total_cost_usd"] >= budget_limit
+            ):
+                abort_reason = "budget"
+            if abort_reason and not running:
+                break
+
+            now = time.monotonic()
+            for child_id, (spec, process, log, deadline) in list(running.items()):
+                if process.poll() is not None:
+                    log.close()
+                    del running[child_id]
+                    status = read_child_state(control_repo, child_id).get("status", "failed")
+                    outcomes[child_id] = {"finished": True, "status": status}
+                    if unrecoverable and status in unrecoverable:
+                        abort_reason = abort_reason or f"unrecoverable:{child_id}"
+                elif now > deadline:
+                    kill_process_group(process)
+                    process.wait()
+                    log.close()
+                    del running[child_id]
+                    write_child_status(control_repo, child_id, "timed_out")
+                    outcomes[child_id] = {"finished": False, "status": "timed_out"}
+
+            if abort_reason.startswith("unrecoverable"):
+                kill_running("cancelled")
+                break
+            if running:
+                time.sleep(CHILD_POLL_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        kill_running("interrupted")
+        raise
+    finally:
+        for spec in pending:
+            outcomes[spec.child_id] = {"finished": False, "status": "cancelled"}
+        pending.clear()
+
+    return outcomes, abort_reason
+
+
 def wait_child_orchestrator(process: subprocess.Popen, config: dict[str, Any]) -> bool:
     """Wait for an arena/shard child orchestrator process. A child runs its own
     full stage pipeline (each stage already has its own timeout), but a hang in
@@ -2736,6 +3943,7 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "architecture_file": shlex.quote(str(ctx.architecture_file)),
         "test_plan_file": shlex.quote(str(ctx.test_plan_file)),
         "diff_file": shlex.quote(str(ctx.diff_file)),
+        "review_diff_file": shlex.quote(str(ctx.run_dir / "diff-review.patch")),
         "review_file": shlex.quote(str(ctx.review_file)),
         "visual_report_file": shlex.quote(str(ctx.run_dir / "visual_report.md")),
         "visual_screenshots_dir": shlex.quote(str(ctx.run_dir / "visual_screenshots")),
@@ -2750,6 +3958,7 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "agents_file": shlex.quote(str(ctx.worktree / "AGENTS.md")),
         "candidates_file": shlex.quote(str(ctx.run_dir / "candidates.md")),
         "judge_file": shlex.quote(str(ctx.run_dir / "judge.md")),
+        "synthesis_file": shlex.quote(str(ctx.run_dir / "synthesis-plan.md")),
         "shards_file": shlex.quote(str(ctx.run_dir / "shards.md")),
         "codex_quality_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-quality.md")),
         "product_quality_skill": shlex.quote(str(ctx.control_repo / "skills" / "fullagent-product-quality" / "SKILL.md")),
@@ -2770,6 +3979,7 @@ def template_values(ctx: RunContext, config: dict[str, Any] | None = None) -> di
         "splitter_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-splitter.md")),
         "merge_fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-merge-fixer.md")),
         "integrator_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-integrator.md")),
+        "synthesizer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-synthesizer.md")),
         "fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-fixer.md")),
         "reviewer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "claude-reviewer.md")),
         "review_fixer_prompt": shlex.quote(str(ctx.control_repo / "prompts" / "codex-review-fixer.md")),
@@ -2827,6 +4037,11 @@ def auto_detect_skills(ctx: RunContext, task: str) -> None:
     )
 
 
+# Last snapshot content hash per run, so back-to-back identical snapshots
+# (e.g. planning stages that never touch the worktree) write nothing.
+_LAST_SNAPSHOT_HASH: dict[str, str] = {}
+
+
 def snapshot_worktree(ctx: RunContext, label: str) -> None:
     if not ctx.worktree.exists():
         return
@@ -2844,6 +4059,10 @@ def snapshot_worktree(ctx: RunContext, label: str) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    digest = hashlib.sha256(diff.stdout.encode("utf-8", errors="replace")).hexdigest()
+    if _LAST_SNAPSHOT_HASH.get(ctx.run_id) == digest:
+        return
+    _LAST_SNAPSHOT_HASH[ctx.run_id] = digest
     status = subprocess.run(
         ["git", "status", "--short"],
         cwd=ctx.worktree,
@@ -2864,6 +4083,19 @@ def snapshot_worktree(ctx: RunContext, label: str) -> None:
         f"Snapshot: {label}",
         f"Patch: `{patch_file}`\n\nStatus:\n\n```text\n{status.stdout or 'clean'}\n```",
     )
+
+
+# Serializes state.json / messages read-modify-write cycles so stages that
+# run in worker threads (parallel verification) cannot interleave writes.
+# Reentrant because record_stage_metrics holds it across read+update.
+_STATE_LOCK = threading.RLock()
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write via a temp file + rename so readers never observe partial JSON."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def update_state(
@@ -2896,18 +4128,26 @@ def update_state(
         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "orchestrator_pid": os.getpid(),
     }
-    if ctx.state_file.exists():
-        previous = json.loads(ctx.state_file.read_text(encoding="utf-8"))
-        state = {**previous, **state}
-    if extra:
-        state.update(extra)
-    ctx.state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _STATE_LOCK:
+        if ctx.state_file.exists():
+            previous = json.loads(ctx.state_file.read_text(encoding="utf-8"))
+            state = {**previous, **state}
+        if extra:
+            state.update(extra)
+        write_text_atomic(
+            ctx.state_file, json.dumps(state, ensure_ascii=False, indent=2)
+        )
 
 
 def add_message(ctx: RunContext, stage: str, role: str, title: str, body: str) -> Path:
-    existing = sorted(ctx.messages_dir.glob("*.md"))
-    index = len(existing) + 1
-    path = ctx.messages_dir / f"{index:03d}-{stage}.md"
+    with _STATE_LOCK:
+        existing = sorted(ctx.messages_dir.glob("*.md"))
+        index = len(existing) + 1
+        path = ctx.messages_dir / f"{index:03d}-{stage}.md"
+        return _write_message(path, stage, role, title, body)
+
+
+def _write_message(path: Path, stage: str, role: str, title: str, body: str) -> Path:
     path.write_text(
         "\n".join(
             [
@@ -3024,6 +4264,34 @@ def read_preview(path: Path, limit: int) -> str:
     return text
 
 
+def render_stage_metrics_rows(state: dict[str, Any]) -> str:
+    metrics = state.get("stage_metrics", {})
+    if not isinstance(metrics, dict) or not metrics:
+        return "<tr><td colspan=\"5\">No stage metrics yet.</td></tr>"
+    rows = []
+    for stage_name, values in metrics.items():
+        if not isinstance(values, dict):
+            continue
+        tokens_in = values.get("tokens_in", values.get("estimated_tokens_in", 0)) or 0
+        tokens_out = values.get("tokens_out", values.get("estimated_tokens_out", 0)) or 0
+        cost = values.get("cost_usd", values.get("estimated_cost_usd", 0)) or 0
+        cost_label = f"${cost:.4f}" if cost else "—"
+        if "estimated_cost_usd" in values and "cost_usd" not in values:
+            cost_label += " (est)"
+        if values.get("cached"):
+            cost_label = "cached"
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(stage_name)}</td>"
+            f"<td>{values.get('duration_seconds', 0)}s</td>"
+            f"<td>{tokens_in:,}</td>"
+            f"<td>{tokens_out:,}</td>"
+            f"<td>{html.escape(cost_label)}</td>"
+            "</tr>"
+        )
+    return "\n".join(rows)
+
+
 def render_dashboard(
     ctx: RunContext,
     state: dict[str, Any],
@@ -3035,6 +4303,15 @@ def render_dashboard(
     stage = html.escape(str(state.get("current_stage", "unknown")))
     flow = render_flow(stage)
     message_cards = "\n".join(render_message(message) for message in messages)
+    totals = cost_totals(state.get("stage_metrics", {}) or {})
+    cost_pill = (
+        f"<span class=\"pill\">cost: ${totals['total_cost_usd']:.2f}"
+        + (" (일부 추정)" if totals["total_estimated_cost_usd"] else "")
+        + "</span>"
+        f"<span class=\"pill\">tokens: {totals['total_tokens_in']:,} in / "
+        f"{totals['total_tokens_out']:,} out</span>"
+    ) if totals["total_cost_usd"] or totals["total_tokens_in"] else ""
+    metrics_rows = render_stage_metrics_rows(state)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -3220,6 +4497,7 @@ def render_dashboard(
       <span class="pill">stage: {stage}</span>
       <span class="pill">run: {html.escape(ctx.run_id)}</span>
       <span class="pill">branch: {html.escape(ctx.branch)}</span>
+      {cost_pill}
     </div>
   </header>
   <div class="flow">
@@ -3239,6 +4517,13 @@ def render_dashboard(
         <p><a href="review.md">review.md</a></p>
         <p><a href="report.md">report.md</a></p>
         <p><a href="state.json">state.json</a></p>
+      </div>
+      <div class="panel">
+        <h2>Stage Metrics</h2>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead><tr><th style="text-align:left;">stage</th><th>time</th><th>in</th><th>out</th><th>cost</th></tr></thead>
+          <tbody>{metrics_rows}</tbody>
+        </table>
       </div>
       <div class="panel">
         <h2>Review</h2>
@@ -3302,6 +4587,7 @@ def stage_alias(stage: str) -> str:
         "merge": "tester",
         "merge_fixer": "tester",
         "integrator": "tester",
+        "synthesizer": "tester",
         "commit": "done",
         "pr": "done",
     }

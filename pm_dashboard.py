@@ -110,6 +110,7 @@ ALIAS = {
     "merge": "tester",
     "merge_fixer": "tester",
     "integrator": "tester",
+    "synthesizer": "tester",
     "commit": "done",
     "pr": "done",
 }
@@ -117,7 +118,7 @@ ALIAS = {
 FAILED_STATUSES = {
     "failed", "worktree_not_writable", "implementation_missing", "tests_missing",
     "tests_failed", "quality_failed", "review_rejected", "integration_failed", "interrupted",
-    "shards_failed", "merge_failed",
+    "shards_failed", "merge_failed", "timed_out", "cancelled", "budget_exhausted",
 }
 STALE_AFTER_SECONDS = 20 * 60
 
@@ -228,6 +229,11 @@ def run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
         "models": state.get("models", {}),
         "updated_at": state.get("updated_at", ""),
         "winner": state.get("winner", ""),
+        "stage_metrics": state.get("stage_metrics", {}),
+        "total_cost_usd": state.get("total_cost_usd", 0),
+        "total_estimated_cost_usd": state.get("total_estimated_cost_usd", 0),
+        "total_tokens_in": state.get("total_tokens_in", 0),
+        "total_tokens_out": state.get("total_tokens_out", 0),
         "messages": messages,
         "artifacts": artifacts,
         "logs": logs,
@@ -356,6 +362,9 @@ def load_runs(runs_dir: Path) -> list[dict[str, Any]]:
                 "message_count": len(messages),
                 "messages": messages,
                 "dashboard_file": state.get("dashboard_file", ""),
+                "total_cost_usd": state.get("total_cost_usd", 0),
+                "total_tokens_in": state.get("total_tokens_in", 0),
+                "total_tokens_out": state.get("total_tokens_out", 0),
             }
         )
     runs.sort(key=lambda run: run.get("updated_at", ""), reverse=True)
@@ -840,7 +849,7 @@ function render(data) {
     <div class="run ${badgeClass(r)}" data-run="${esc(r.run_id)}" data-jump="artifacts">
       <div class="head">
         <div><span class="title">${esc(r.title)}</span>
-          <div class="sub">${esc(r.branch)}${r.winner ? " · 🏆 승자: " + esc(r.winner) : ""} · diff ${fmtBytes(r.diff_bytes)} · ${relTime(r.updated_at)}</div></div>
+          <div class="sub">${esc(r.branch)}${r.winner ? " · 🏆 승자: " + esc(r.winner) : ""} · diff ${fmtBytes(r.diff_bytes)}${r.total_cost_usd ? ` · $${Number(r.total_cost_usd).toFixed(2)}` : ""} · ${relTime(r.updated_at)}</div></div>
         <span class="badge ${badgeClass(r)}">${STATUS_LABEL[r.status] || esc(r.status)}</span>
       </div>
       ${r.files_changed.length ? `<div class="chips">변경 파일: ${r.files_changed.slice(0, 8).map((f) => `<span>${esc(f)}</span>`).join("")}${r.files_changed.length > 8 ? `<span>+${r.files_changed.length - 8}개</span>` : ""}</div>` : ""}
@@ -875,28 +884,53 @@ function timelineHtml(messages) {
     <details><summary><b>${esc(m.role)}</b> · ${esc(m.title)} <span style="color:var(--text-3)">· ${relTime(m.created_at)}${m.run_title ? " · " + esc(m.run_title) : ""}</span></summary>
     <pre>${esc(m.body || "(내용 없음)")}</pre></details>`).join("");
 }
+function stageMetricsHtml(metrics) {
+  const entries = Object.entries(metrics || {});
+  if (!entries.length) return '<div class="empty">아직 기록된 스테이지 지표가 없습니다.</div>';
+  let totalCost = 0, totalIn = 0, totalOut = 0, hasEstimate = false;
+  const rows = entries.map(([stage, m]) => {
+    const tin = m.tokens_in ?? m.estimated_tokens_in ?? 0;
+    const tout = m.tokens_out ?? m.estimated_tokens_out ?? 0;
+    const cost = m.cost_usd ?? m.estimated_cost_usd ?? 0;
+    const isEst = m.cost_usd === undefined && m.estimated_cost_usd !== undefined;
+    if (isEst) hasEstimate = true;
+    totalCost += cost; totalIn += tin; totalOut += tout;
+    const costLabel = m.cached ? "캐시" : cost ? `$${cost.toFixed(4)}${isEst ? " (추정)" : ""}` : "—";
+    return `<tr><td>${esc(stage)}</td><td>${m.duration_seconds ?? 0}s</td>
+      <td>${Number(tin).toLocaleString()}</td><td>${Number(tout).toLocaleString()}</td>
+      <td>${costLabel}</td><td>${m.attempts ?? "—"}</td><td>${m.fallback_used ? "예" : ""}</td></tr>`;
+  }).join("");
+  return `<table style="width:100%;border-collapse:collapse" class="metrics">
+    <thead><tr><th style="text-align:left">스테이지</th><th>시간</th><th>입력 토큰</th><th>출력 토큰</th><th>비용</th><th>시도</th><th>폴백</th></tr></thead>
+    <tbody>${rows}</tbody>
+    <tfoot><tr><td><b>합계</b></td><td></td><td><b>${totalIn.toLocaleString()}</b></td>
+      <td><b>${totalOut.toLocaleString()}</b></td><td><b>$${totalCost.toFixed(4)}${hasEstimate ? " (일부 추정)" : ""}</b></td><td></td><td></td></tr></tfoot>
+  </table>`;
+}
 
 function drawPanel() {
   const d = view.data;
   let bodyHtml = "";
   if (view.kind === "run") {
-    const tabs = ["타임라인", "산출물", "로그"];
+    const tabs = ["타임라인", "산출물", "로그", "비용"];
     if (view.tab === 0) bodyHtml = timelineHtml(d.messages);
     else if (view.tab === 1) {
       bodyHtml = d.artifacts.length
         ? pillsHtml(d.artifacts, view.pill, (a) => a.label) +
           `<pre>${esc(d.artifacts[view.pill].content || "(비어 있음)")}</pre>`
         : '<div class="empty">산출물이 아직 없습니다.</div>';
-    } else {
+    } else if (view.tab === 2) {
       bodyHtml = d.logs.length
         ? pillsHtml(d.logs, view.pill, (l) => l.name) +
           `<pre>${esc(d.logs[view.pill].content || "(비어 있음)")}</pre>`
         : '<div class="empty">로그가 아직 없습니다.</div>';
+    } else {
+      bodyHtml = stageMetricsHtml(d.stage_metrics);
     }
     panel.innerHTML = `
       <div class="head"><h2>${esc(d.title)} <span class="badge ${badgeClass(d)}">${STATUS_LABEL[d.status] || esc(d.status)}</span></h2>
         <button class="close">닫기 ✕</button></div>
-      <div class="sub">${esc(d.run_id)} · ${esc(d.branch)} · 단계: ${STAGE_LABEL[d.current_stage] || esc(d.current_stage)}${d.models?.claude ? ` · Claude ${esc(d.models.claude.name)}/${esc(d.models.claude.effort)}` : ""}${d.models?.codex ? ` · Codex ${esc(d.models.codex.name)}/${esc(d.models.codex.effort)}` : ""}${d.winner ? " · 🏆 " + esc(d.winner) : ""}</div>
+      <div class="sub">${esc(d.run_id)} · ${esc(d.branch)} · 단계: ${STAGE_LABEL[d.current_stage] || esc(d.current_stage)}${d.models?.claude ? ` · Claude ${esc(d.models.claude.name)}/${esc(d.models.claude.effort)}` : ""}${d.models?.codex ? ` · Codex ${esc(d.models.codex.name)}/${esc(d.models.codex.effort)}` : ""}${d.winner ? " · 🏆 " + esc(d.winner) : ""}${d.total_cost_usd ? ` · 비용 $${Number(d.total_cost_usd).toFixed(2)}${d.total_estimated_cost_usd ? " (일부 추정)" : ""}` : ""}${d.total_tokens_in ? ` · 토큰 ${Number(d.total_tokens_in).toLocaleString()}/${Number(d.total_tokens_out).toLocaleString()}` : ""}</div>
       ${tabsHtml(tabs)}${bodyHtml}`;
   } else {
     const tabs = ["활동 내역", "산출물"];

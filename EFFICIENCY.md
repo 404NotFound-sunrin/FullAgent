@@ -30,6 +30,97 @@
 
 ---
 
+## 0.5 구현 현황 (2026-07-14 반영)
+
+이 문서의 14개 항목이 전부 구현되어 저장소에 반영됐다. 기존 테스트 107개 전체 통과 +
+신규 테스트 44개(`tests/test_efficiency.py`) 추가. 아래는 구현하면서 이 문서와 달라진
+지점과, 문서에 없던 추가 개선 사항의 기록이다.
+
+### 구현 요약
+
+| # | 항목 | 상태 | 켜는 방법 |
+|---|------|------|-----------|
+| §3.1 | 토큰·비용 계측 | 구현 | 항상 켜짐. 단가는 설정 `pricing` (없으면 토큰만 기록) |
+| §3.5 | 리뷰어 diff 위생 | 구현 | `diff-review.patch` 항상 생성. 리뷰 커맨드가 `{review_diff_file}` 참조 시 적용 (example 반영) |
+| §3.6 | 스테이지별 모델 라우팅 | 구현 | `models.stage_overrides.<stage>.<provider>` |
+| §3.9 | 풀스캔 수리 | 구현 | 항상 켜짐 (`git ls-files` 기반 1패스, node_modules 등 자연 배제) |
+| §3.10 | 샤드 fail-fast | 구현 | 기본 켜짐, `--no-fail-fast` 또는 `shard_fail_fast: false`로 해제 |
+| §3.8 | visual 재검증 스킵 | 구현 | `codex_quality.reuse_visual_evidence` (코드 기본 false, example true) |
+| §3.2 | 샤드 계획 재사용 | 구현 | 샤드 모드에서 자동 (`--inherit-plan`은 내부 플래그) |
+| §3.7 | 아레나 계획 공유 포크 | 구현 | `--arena-fork-at implementer` (기본 `task` = 현행 유지) |
+| §3.4 | `--resume` | 구현 | `--resume <run-id>`. `completed_stages`가 state.json에 기록됨 |
+| §3.3 | 검증 병렬화 | 구현 | `parallel_verification: true` (선행 락 작업 포함) |
+| §3.11 | 계획 캐시 | 구현 | `cache.enabled: true` + `--no-cache` 해제. 저장소는 `.fullagent_cache/` |
+| §3.12 | `--budget` | 구현 | `--budget <USD>` 또는 `budget.max_cost_usd`, 동시성은 `budget.max_concurrent_children` |
+| §3.13 | 질문 라운드 개선 | 구현(대안) | 항상 켜짐 (답변 파일에 이어하기 지시 자동 첨부 + 프롬프트 규칙 강화) |
+| §3.14 | 아레나 합성 | 구현 | `--arena-synthesize` + `commands.synthesizer` |
+
+### 스펙과 달라진 지점 (의도적 변경)
+
+1. **§3.7 포크 지점**: 문서는 "부모가 test_writer까지 실행"이라 했지만 test_writer는
+   테스트를 **워크트리에** 쓰는 스테이지라 워크트리가 없는 아레나 부모가 실행할 수 없다.
+   실제 포크 지점은 architect까지이고, 각 후보가 자기 워크트리에서 test_writer부터 시작한다.
+2. **§3.10 기본값**: 문서 §4의 "모든 신기능은 opt-in" 원칙과 달리 fail-fast는 기본
+   켜짐(opt-out)으로 구현했다. 근거: 성공 경로 동작은 바이트 동일하고, 실패가 확정된
+   경우의 최종 상태(`shards_failed`)도 동일하며, 차이는 낭비되는 자식 실행 시간뿐이다.
+   보수적으로 돌리려면 `--no-fail-fast`.
+3. **§3.8 기본값**: 코드 기본은 재사용 꺼짐(기존 동작 유지), `fullagent.example.json`은
+   켜짐 — 신규 `--init` 사용자만 자동 혜택.
+4. **§3.13**: `codex exec resume`은 로컬 CLI 동작을 검증할 수 없어 도입하지 않았다.
+   문서가 권장한 대안(재실행 시 "git status/diff 먼저 확인 후 이어서 작업" 지시)을
+   두 겹으로 구현: 질문-답변 라운드마다 answers.md 끝에 이어하기 공지를 자동 첨부하고,
+   `prompts/codex-implementer.md`의 재실행 규칙을 질문 라운드까지 포괄하게 확장했다.
+5. **§3.14 합성 위치**: 문서는 "승자 워크트리에서" 합성이라 했지만, 실패 시 승자를
+   오염 없이 보존하기 위해 **별도 합성 워크트리**(HEAD에서 생성 → 승자 diff 적용 →
+   synthesizer 실행 → 전체 게이트 재통과)로 구현했다. 게이트 실패 시 합성 워크트리를
+   버리고 승자를 그대로 쓴다. 심판 프롬프트는 확장본 `prompts/claude-judge-synthesize.md`,
+   실행자는 `prompts/codex-synthesizer.md` + `commands.synthesizer`.
+6. **§3.1 파싱 전략**: claude 커맨드에 `--output-format json`을 강제하면 산출물
+   리다이렉트(`> plan.md`)가 JSON으로 오염되므로 커맨드는 건드리지 않았다. 대신
+   stdout/stderr에 나타나는 토큰 사용 표기를 정규식(claude JSON usage, codex
+   `tokens used:` 계열)으로 베스트에포트 파싱하고, 실패 시 입력 파일 크기·출력 크기
+   기반 추정치를 `estimated_*` 필드로 기록한다. 실제 CLI 출력 형식 확인 후
+   `TOKEN_*_PATTERN` 정규식만 조정하면 된다.
+7. **§3.12 자식 예산**: 부모는 자식들의 비용 합계를 보고 새 자식 기동을 중단하고
+   (`run_child_orchestrators`의 budget 체크), `--budget` 값을 자식에게도 전달해 자식이
+   자기 실행 안에서 스테이지 단위로 중단한다. 실행 중인 자식을 예산 이유로 죽이지는
+   않는다(진행 중 작업 보존).
+
+### 문서에 없던 추가 개선 (구현하면서 발견)
+
+- **A. 심판 입력 diff 위생**: 아레나 `candidates.md`가 전체 diff 대신
+  `diff-review.patch`(lock/바이너리 제거본)를 사용 — §3.5의 효과가 심판 토큰에도 적용.
+  합성 모드에서는 후보당 절단 상한을 15,000자 → 60,000자로 올려 합성 판단 정보를 보존.
+- **B. state.json 원자적 쓰기**: `update_state`가 임시 파일 + `os.replace`로 쓰도록
+  변경. 대시보드/부모 오케스트레이터가 절반만 쓰인 JSON을 읽는 크래시 케이스 제거.
+  (§3.3 락과 함께 `add_message` 번호 경합도 해결.)
+- **C. 스냅샷 중복 제거**: `snapshot_worktree`가 직전 스냅샷과 동일한 diff면 파일을
+  쓰지 않는다. 계획 스테이지 구간에서 동일 스냅샷이 3~4회 반복 저장되던 디스크·메시지
+  낭비 제거.
+- **D. 죽인 자식의 상태 정리**: 스케줄러가 kill한 자식의 state.json을
+  `timed_out`/`cancelled`/`interrupted`로 덮어써서 PM 대시보드에 유령 "running"이
+  남지 않게 함 (`write_child_status`).
+- **E. PM 대시보드 비용 탭**: run 상세에 "비용" 탭 추가 — 스테이지별 시간/토큰/비용/
+  시도/폴백 표 + 합계. run 카드와 상세 헤더에도 누적 비용 표시. 실패 상태 목록에
+  `timed_out`/`cancelled`/`budget_exhausted` 추가.
+- **F. E2E 데모 테스트**: `--budget 2.5`로 시작 → planner가 $3.00 기록 → 예산 소진
+  보존 종료(`budget_exhausted`) → `--resume <id> --budget 100`으로 planner 스킵 후
+  `approved` 완주까지를 mock CLI로 검증하는 테스트
+  (`test_e2e_budget_exhaustion_then_resume`), 그리고 샤드 자식들이 planner를 한 번도
+  돌리지 않고 부모 architect 1회만으로 통합 승인까지 가는 테스트
+  (`test_e2e_shard_children_inherit_plan`)를 추가.
+
+### 남긴 것 (비채택 판단 기록)
+
+- `add_message` O(n²) glob, `update_state` 전체 재기록 등 §2.10 항목은 그대로 두었다
+  (락·원자화로 안전성만 보강). 실측상 AI 스테이지 비용 대비 무의미.
+- 샤드 커밋의 git identity 미설정 문제(제품 repo에 user.name이 없으면 `git commit`
+  실패 가능)는 효율과 무관한 견고성 이슈라 손대지 않았다. 후속 수정 후보.
+- `wait_child_orchestrator`는 신규 스케줄러로 대체됐지만, 외부에서 참조할 수 있어
+  함수 자체는 남겨 두었다.
+
+---
+
 ## 1. 현재 비용 구조 (코드 기준)
 
 ### 1.1 단일 실행 파이프라인은 완전 직렬이다

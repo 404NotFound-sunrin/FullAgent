@@ -14,9 +14,11 @@ binding workflow context alongside the task, plan, and architecture.
 # Rules
 
 - Read the repository before editing.
-- This stage may be retried after a transient CLI failure. Inspect existing
-  uncommitted work first, preserve correct partial progress, and resume
-  idempotently instead of recreating or duplicating it.
+- This stage may be re-run after a transient CLI failure or after a
+  question/answer round. In both cases the worktree may already hold your
+  previous progress: run `git status` and `git diff` first, preserve correct
+  partial work, and resume idempotently instead of recreating or duplicating
+  it.
 - Keep changes scoped to the plan and user task.
 - Prefer existing patterns over new abstractions.
 - Treat `architecture.md` as a binding module map. Create its directories and

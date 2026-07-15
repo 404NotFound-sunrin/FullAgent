@@ -36,8 +36,25 @@ Shared role contracts: [Codex quality profile](prompts/codex-quality.md) and
 ## Parallel Modes
 
 - Arena: [Claude Judge](prompts/claude-judge.md) compares complete candidate runs.
+  - `--arena-fork-at implementer` plans once and forks candidates from the shared plan (cheaper, less diverse).
+  - `--arena-synthesize` lets the [synthesis judge](prompts/claude-judge-synthesize.md) plan transplants that the [Synthesizer](prompts/codex-synthesizer.md) applies; the result must re-pass every gate or the plain winner is kept.
 - Shards: [Claude Splitter](prompts/claude-splitter.md) → [Merge Fixer](prompts/codex-merge-fixer.md) → [Integrator](prompts/codex-integrator.md).
+  - Shard children inherit the parent's plan/architecture (`--inherit-plan`, automatic) instead of re-planning.
+  - A shard that fails unrecoverably stops its siblings (fail-fast); disable with `--no-fail-fast`.
 - [Shard integration design record](codex-task-shard-integration.md) preserves the original failure evidence and implementation decisions.
+
+## Efficiency Controls
+
+Design rationale and measurements: [EFFICIENCY.md](EFFICIENCY.md).
+
+- Cost metering: every AI stage records tokens and USD in `state.json` (`stage_metrics`, `total_cost_usd`); set per-model rates in `pricing`. Shown in the run dashboard, the PM dashboard's 비용 tab, and reports.
+- `--budget <USD>` (or `budget.max_cost_usd`): stop starting new stages/children once spent; the run is preserved for `--resume`. `budget.max_concurrent_children` caps parallel arena/shard children.
+- `--resume <run-id>`: continue a preserved run (`infra_interrupted`, `budget_exhausted`, failures); finished planning/implementation stages are skipped, all gates re-run.
+- Planning cache: with `cache.enabled`, brainstormer/planner/architect results are reused across runs with identical inputs (`.fullagent_cache/`); `--no-cache` disables per run.
+- `models.stage_overrides.<stage>`: cheaper models/effort for low-stakes stages (answerer, brainstormer) without touching implementation quality.
+- Reviewer prompts read `{review_diff_file}` (`diff-review.patch`): the same diff minus lockfiles/minified/binary payloads (`review_diff_excludes`). `diff.patch` stays complete.
+- `parallel_verification`: run the visual auditor and independent Codex review concurrently in each review round.
+- `codex_quality.reuse_visual_evidence`: skip the browser session in review rounds whose frontend fingerprint is unchanged (backend-only fixes).
 
 ## Quality References
 
