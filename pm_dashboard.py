@@ -718,9 +718,10 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
       <div class="form-row">
         <div>
           <label>Claude 모델</label>
-          <input id="f-claude-model" type="text" list="claude-models" value="sonnet" autocomplete="off">
+          <input id="f-claude-model" type="text" list="claude-models" value="claude-fable-5" autocomplete="off">
           <datalist id="claude-models">
-            <option value="sonnet"><option value="opus"><option value="haiku">
+            <option value="claude-fable-5" label="fable 5">
+            <option value="fable"><option value="opus"><option value="sonnet"><option value="haiku">
           </datalist>
         </div>
         <div>
@@ -732,9 +733,12 @@ h2 { font-size: 14px; font-weight: 600; color: var(--text-2); margin-bottom: 12p
         </div>
         <div>
           <label>Codex 모델</label>
-          <input id="f-codex-model" type="text" list="codex-models" value="gpt-5.4" autocomplete="off">
+          <input id="f-codex-model" type="text" list="codex-models" value="gpt-5.6-sol" autocomplete="off">
           <datalist id="codex-models">
-            <option value="gpt-5.4"><option value="gpt-5.3-codex">
+            <option value="gpt-5.6-sol" label="5.6 Sol">
+            <option value="gpt-5.6-terra" label="5.6 Terra">
+            <option value="gpt-5.6-luna" label="5.6 Luna">
+            <option value="gpt-5.5"><option value="gpt-5.4">
           </datalist>
         </div>
         <div>
@@ -997,11 +1001,11 @@ document.querySelector(".nav").addEventListener("click", async (e) => {
       if (!document.getElementById("f-brief").value) document.getElementById("f-brief").value = t.brief || "";
       if (!document.getElementById("f-design").value) document.getElementById("f-design").value = t.design || "";
       if (t.models?.claude) {
-        document.getElementById("f-claude-model").value = t.models.claude.name || "sonnet";
+        document.getElementById("f-claude-model").value = t.models.claude.name || "claude-fable-5";
         document.getElementById("f-claude-effort").value = t.models.claude.effort || "low";
       }
       if (t.models?.codex) {
-        document.getElementById("f-codex-model").value = t.models.codex.name || "gpt-5.4";
+        document.getElementById("f-codex-model").value = t.models.codex.name || "gpt-5.6-sol";
         document.getElementById("f-codex-effort").value = t.models.codex.effort || "low";
       }
     } catch (err) { /* 템플릿 없이 진행 */ }
